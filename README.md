@@ -48,3 +48,11 @@ dotnet publish -c Release -r win-x64 -p:PublishSingleFile=true
 ```
 
 The single-file publish bundles the OCR models into the executable. The `llama\` folder is copied next to it.
+
+## License
+
+Copyright (C) 2026 Mike Yoon
+
+MyScan is free software. You can redistribute and modify it under the terms of the [GNU General Public License](LICENSE), version 3 or (at your option) any later version. The scanner protocol and calibration code in [Scanner/](Scanner/) is ported from the SANE `epjitsu` backend (m. allan noah et al.), which is licensed GPL-2.0-or-later and so can be used under GPL v3.
+
+MyScan is distributed without any warranty. See the license for details.
