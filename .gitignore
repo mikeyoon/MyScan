@@ -1,0 +1,13 @@
+# Build output
+bin/
+obj/
+publish/
+*.user
+*.suo
+.vs/
+.vscode/
+.idea/
+
+# Prebuilt llama.cpp server: download it as described in llama/VERSION.txt
+llama/*
+!llama/VERSION.txt

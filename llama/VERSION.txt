@@ -1,0 +1,10 @@
+llama.cpp server for the receipt vision model (Receipts\LlamaServer.cs).
+
+Build: PrismML fork prism-b10831-9d9efea, Windows x64 Vulkan
+Source: https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b10831-9d9efea
+        (llama-prism-b10831-9d9efea-bin-win-vulkan-x64.zip)
+
+Only llama-server.exe and the DLLs it loads are kept. The PrismML fork (or an upstream
+build recent enough to include the Bonsai 2 Q2_0/Hadamard support) is required for
+bonsai-2:27b; older llama.cpp builds load the model but produce garbage.
+To upgrade, replace these files with the same set from a newer release.

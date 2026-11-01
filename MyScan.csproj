@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWindowsForms>true</UseWindowsForms>
+    <!-- WPF is only used for its JPEG encoder (System.Windows.Media.Imaging). -->
+    <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RootNamespace>MyScan</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- PaddleOCR PP-OCRv5 models on ONNX Runtime (models ship in the package, copied to models/v5). -->
+    <PackageReference Include="RapidOcrNet" Version="4.2.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- llama.cpp server for the receipt vision model, copied to llama\ next to the exe (see llama\VERSION.txt). -->
+    <None Update="llama\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- RapidOcrNet copies its models after Publish, which misses the single-file bundle; add them to the bundle instead
+       and remove the loose copy. Publish with: dotnet publish -c Release -r win-x64 -p:PublishSingleFile=true -->
+  <PropertyGroup Condition="'$(PublishSingleFile)' == 'true'">
+    <SelfContained>true</SelfContained>
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+
+  <Target Name="BundleOcrModels" AfterTargets="ComputeResolvedFilesToPublishList" Condition="'$(PublishSingleFile)' == 'true'">
+    <ItemGroup>
+      <ResolvedFileToPublish Include="@(Models)" RelativePath="models\v5\%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="RemoveLooseOcrModels" AfterTargets="CopyModelsPublish" Condition="'$(PublishSingleFile)' == 'true'">
+    <RemoveDir Directories="$(PublishDir)models" />
+  </Target>
+
+  <ItemGroup>
+    <!-- UseWPF drops System.IO and System.Net.Http from the implicit usings. -->
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
+  </ItemGroup>
+
+</Project>
