@@ -11,7 +11,8 @@ public enum LlamaBackend { Auto, Cuda, Vulkan }
 /// <summary>
 /// The llama.cpp server that runs the receipt vision model. A llama\ folder next to MyScan.exe holding
 /// llama-server.exe is used as is, for a build of your own. Otherwise the pinned upstream release is
-/// downloaded on the first receipt into %LocalAppData%\MyScan\llama\&lt;build&gt;-&lt;backend&gt;, verified
+/// downloaded at startup (<see cref="LlamaDownloadDialog"/>), or on the first receipt if that was cancelled
+/// or failed, into %LocalAppData%\MyScan\llama\&lt;build&gt;-&lt;backend&gt;, verified
 /// against its SHA-256, and only llama-server and the DLLs it loads are kept. Builds and backends
 /// get separate folders because llama-server loads every ggml-*.dll next to it, and a leftover one
 /// from another backend would add the same GPU twice.
@@ -71,9 +72,12 @@ public static class LlamaRuntime
 
     private static string InstallFolder(LlamaBackend backend) => Path.Combine(Folder, $"{Build}-{backend.ToString().ToLowerInvariant()}");
 
+    /// <summary>What an install is doing, and how far along that step is (0-100).</summary>
+    public sealed record InstallProgress(string Status, int Percent);
+
     private static readonly object Gate = new();
-    private static Task? _download;
-    private static long _downloaded, _total;
+    private static Task? _install;
+    private static volatile InstallProgress _last = new("", 0);
 
     /// <summary>llama-server.exe from a llama\ folder next to MyScan.exe, or the installed download.</summary>
     public static bool TryFind(out string exe)
@@ -87,75 +91,129 @@ public static class LlamaRuntime
     /// <summary>A short description for the log, e.g. "llama.cpp b12977 CUDA".</summary>
     public static string Describe() => TryFind(out var exe) && exe == LocalExe
         ? $"llama.cpp from {Path.GetDirectoryName(LocalExe)}"
-        : $"llama.cpp {Build} {(Backend == LlamaBackend.Cuda ? "CUDA" : "Vulkan")}";
+        : Describe(Backend);
+
+    private static string Describe(LlamaBackend backend) =>
+        $"llama.cpp {Build} {(backend == LlamaBackend.Cuda ? "CUDA" : "Vulkan")}";
 
     /// <summary>Bytes still to download for the current backend.</summary>
     public static long DownloadSize => Packages[Backend].Sum(p => HttpDownload.Remaining(ZipPath(p), p.Size));
 
-    /// <summary>Starts downloading and installing the server in the background unless that's already happening.</summary>
-    /// <returns>A status line, e.g. "llama.cpp is downloading (40% of 661 MB)".</returns>
-    public static string EnsureDownloading(Action<string>? log)
+    /// <summary>
+    /// Downloads and installs the server for the current backend. If an install is already running,
+    /// returns that one instead, and <paramref name="progress"/> and <paramref name="ct"/> are not used.
+    /// The task fails with HttpRequestException, IOException, InvalidDataException or
+    /// UnauthorizedAccessException, or is cancelled; downloaded data is kept, so the next attempt resumes.
+    /// </summary>
+    public static Task InstallAsync(IProgress<InstallProgress>? progress, CancellationToken ct = default)
     {
-        var backend = Backend;
         lock (Gate)
         {
-            if (_download is not { IsCompleted: false })
-            {
-                _downloaded = 0;
-                _total = Math.Max(1, DownloadSize);
-                log?.Invoke($"Downloading {Describe()} ({Mb(_total)}) to {Folder} in the background; " +
-                    "receipts use OCR rules only until it finishes.");
-                _download = Task.Run(() => Install(backend, log));
-            }
-            return $"llama.cpp is downloading ({Percent()}% of {Mb(_total)})";
+            if (_install is { IsCompleted: false }) return _install;
+            var backend = Backend;
+            _install = Task.Run(() => Install(backend, progress, ct), ct);
+            return _install;
         }
     }
 
-    private static async Task Install(LlamaBackend backend, Action<string>? log)
+    /// <summary>
+    /// Starts installing the server in the background unless that's already happening, for when the
+    /// startup download was cancelled or failed.
+    /// </summary>
+    /// <returns>A status line, e.g. "llama.cpp is downloading (40%)".</returns>
+    public static string EnsureDownloading(Action<string>? log)
     {
+        lock (Gate)
+        {
+            if (_install is not { IsCompleted: false })
+            {
+                log?.Invoke($"Downloading {Describe()} ({Mb(DownloadSize)}) to {Folder} in the background; " +
+                    "receipts use OCR rules only until it finishes.");
+                InstallAsync(null).ContinueWith(t => log?.Invoke(t.IsCompletedSuccessfully
+                    ? $"{Describe()} installed; it will be used from the next receipt."
+                    : $"llama.cpp download failed ({t.Exception?.InnerException?.Message}); it will resume on the next receipt."));
+            }
+            return $"llama.cpp is downloading ({_last.Percent}%)";
+        }
+    }
+
+    private static async Task Install(LlamaBackend backend, IProgress<InstallProgress>? progress, CancellationToken ct)
+    {
+        void Report(string status, int percent)
+        {
+            _last = new(status, percent);
+            progress?.Report(_last);
+        }
+
         var packages = Packages[backend];
+        var name = Describe(backend);
         var target = InstallFolder(backend);
         var staging = target + ".partial";
+
+        Directory.CreateDirectory(DownloadFolder);
+        long total = Math.Max(1, packages.Sum(p => HttpDownload.Remaining(ZipPath(p), p.Size)));
+        // The zips, plus their contents unpacked.
+        long free = new DriveInfo(Path.GetPathRoot(Folder)!).AvailableFreeSpace;
+        long needed = total + packages.Sum(p => p.Size) * 2;
+        if (free < needed) throw new IOException($"not enough disk space: {Mb(needed)} needed, {Mb(free)} free");
+
+        long done = 0;
+        Report($"Downloading {name}...", 0);
+        foreach (var p in packages)
+        {
+            await HttpDownload.FileAsync(p.Url, ZipPath(p), p.Sha256, p.Size, bytes =>
+            {
+                done += bytes;
+                Report($"Downloading {name}: {Mb(done)} of {Mb(total)}", (int)Math.Min(100, done * 100 / total));
+            }, ct);
+        }
+
         try
         {
-            Directory.CreateDirectory(DownloadFolder);
-            // The zips, plus their contents unpacked.
-            long free = new DriveInfo(Path.GetPathRoot(Folder)!).AvailableFreeSpace;
-            long needed = _total + packages.Sum(p => p.Size) * 2;
-            if (free < needed) throw new IOException($"not enough disk space: {Mb(needed)} needed, {Mb(free)} free");
-
-            int lastTenth = 0;
-            void Report(long bytes)
-            {
-                Interlocked.Add(ref _downloaded, bytes);
-                int tenth = Percent() / 10;
-                if (tenth > lastTenth && tenth < 10) log?.Invoke($"llama.cpp download: {tenth * 10}% of {Mb(_total)}");
-                lastTenth = tenth;
-            }
-
-            foreach (var p in packages)
-                await HttpDownload.FileAsync(p.Url, ZipPath(p), p.Sha256, p.Size, Report);
-
             if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
             Directory.CreateDirectory(staging);
-            foreach (var p in packages)
-            {
-                using var zip = ZipFile.OpenRead(ZipPath(p));
-                foreach (var entry in zip.Entries.Where(e => Keep(e.Name)))
-                    entry.ExtractToFile(Path.Combine(staging, entry.Name), overwrite: true);
-            }
+            await Unpack(packages, staging, name, Report, ct);
             if (!File.Exists(Path.Combine(staging, "llama-server.exe")))
                 throw new InvalidDataException("llama-server.exe is not in the download");
             if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
             Directory.Move(staging, target);
-
-            foreach (var p in packages) File.Delete(ZipPath(p));
-            RemoveOtherInstalls(target);
-            log?.Invoke($"{Describe()} installed; it will be used from the next receipt.");
         }
-        catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException)
+        finally
         {
-            log?.Invoke($"llama.cpp download failed ({e.Message}); it will resume on the next receipt.");
+            if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
+        }
+
+        foreach (var p in packages) File.Delete(ZipPath(p));
+        RemoveOtherInstalls(target);
+        Report($"{name} is installed.", 100);
+    }
+
+    /// <summary>Extracts the files to keep (see <see cref="Keep"/>) from the zips, reporting progress by bytes.</summary>
+    private static async Task Unpack(Package[] packages, string folder, string name, Action<string, int> report, CancellationToken ct)
+    {
+        var zips = packages.Select(p => ZipFile.OpenRead(ZipPath(p))).ToList();
+        try
+        {
+            var entries = zips.SelectMany(z => z.Entries).Where(e => Keep(e.Name)).ToList();
+            long total = Math.Max(1, entries.Sum(e => e.Length)), done = 0;
+            var buffer = new byte[1 << 20];
+            report($"Unpacking {name}...", 0);
+            foreach (var entry in entries)
+            {
+                await using var source = entry.Open();
+                await using var target = File.Create(Path.Combine(folder, entry.Name));
+                int read;
+                while ((read = await source.ReadAsync(buffer, ct)) > 0)
+                {
+                    await target.WriteAsync(buffer.AsMemory(0, read), ct);
+                    done += read;
+                    report($"Unpacking {name}: {entry.Name}", (int)(done * 100 / total));
+                }
+            }
+        }
+        finally
+        {
+            foreach (var zip in zips) zip.Dispose();
         }
     }
 
@@ -201,8 +259,6 @@ public static class LlamaRuntime
     }
 
     private static string ZipPath(Package p) => Path.Combine(DownloadFolder, p.FileName);
-
-    private static int Percent() => (int)Math.Min(99, Interlocked.Read(ref _downloaded) * 100 / _total);
 
     private static string Mb(long bytes) => $"{bytes / 1e6:0} MB";
 }

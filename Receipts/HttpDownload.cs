@@ -15,7 +15,8 @@ public static class HttpDownload
 
     /// <summary>Downloads to path.partial (resuming if it exists), verifies the hash, then renames to path.</summary>
     /// <param name="report">Called with each count of newly downloaded bytes.</param>
-    public static async Task FileAsync(string url, string path, string sha256, long size, Action<long> report)
+    /// <param name="ct">Cancels the download; what was saved stays in path.partial for the next attempt.</param>
+    public static async Task FileAsync(string url, string path, string sha256, long size, Action<long> report, CancellationToken ct = default)
     {
         if (File.Exists(path)) return;
 
@@ -25,24 +26,24 @@ public static class HttpDownload
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             if (have > 0) request.Headers.Range = new RangeHeaderValue(have, null);
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             response.EnsureSuccessStatusCode();
             if (response.StatusCode != HttpStatusCode.PartialContent) have = 0; // server ignored the range
 
-            await using var source = await response.Content.ReadAsStreamAsync();
+            await using var source = await response.Content.ReadAsStreamAsync(ct);
             await using var target = new FileStream(partial, have > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
             var buffer = new byte[1 << 20];
             int read;
-            while ((read = await source.ReadAsync(buffer)) > 0)
+            while ((read = await source.ReadAsync(buffer, ct)) > 0)
             {
-                await target.WriteAsync(buffer.AsMemory(0, read));
+                await target.WriteAsync(buffer.AsMemory(0, read), ct);
                 report(read);
             }
         }
 
         string hash;
         await using (var stream = new FileStream(partial, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20))
-            hash = Convert.ToHexString(await SHA256.HashDataAsync(stream)).ToLowerInvariant();
+            hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)).ToLowerInvariant();
         if (hash != sha256)
         {
             File.Delete(partial);

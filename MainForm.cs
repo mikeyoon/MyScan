@@ -99,14 +99,18 @@ public sealed class MainForm : Form
         {
             ScanJob.EnsureFolders();
             AddLog($"Saving to {ScanJob.RootFolder}");
-            // Shown once the window is up, so the question has a visible owner.
-            BeginInvoke(OfferToCloseScanSnap);
+            // Shown once the window is up, so the dialogs have a visible owner.
+            BeginInvoke(() =>
+            {
+                OfferToCloseScanSnap();
+                InstallLlamaIfMissing();
+            });
 
             // The scanner's own Scan button starts a scan just like the Scan button here.
             _button = new ScanButtonWatcher();
             _button.Pressed += async () =>
             {
-                if (_cts != null) return; // already scanning
+                if (_cts != null || _installingLlama) return; // already scanning, or the download dialog is up
                 AddLog("Scanner button pressed.");
                 await ScanAsync();
             };
@@ -223,6 +227,25 @@ public sealed class MainForm : Form
     {
         if (_lastPath != null && File.Exists(_lastPath))
             Process.Start(new ProcessStartInfo(_lastPath) { UseShellExecute = true });
+    }
+
+    private bool _installingLlama;
+
+    /// <summary>Downloads llama.cpp for the receipt vision model, with a progress dialog, unless it's installed.</summary>
+    private void InstallLlamaIfMissing()
+    {
+        if (Receipts.LlamaRuntime.TryFind(out _)) return;
+        _installingLlama = true;
+        try
+        {
+            using var dialog = new LlamaDownloadDialog();
+            dialog.ShowDialog(this);
+            AddLog(dialog.Outcome);
+        }
+        finally
+        {
+            _installingLlama = false;
+        }
     }
 
     /// <summary>Set when the user chose to keep ScanSnap running; not asked again until MyScan restarts.</summary>
