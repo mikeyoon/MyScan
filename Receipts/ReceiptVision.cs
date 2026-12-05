@@ -36,6 +36,11 @@ public sealed class ReceiptVision(string model)
     public bool IsAvailable(out string note)
     {
         note = "";
+        if (LlamaRuntime.Skipped && !LlamaRuntime.TryFind(out _))
+        {
+            note = "llama.cpp isn't installed; MyScan offers it at the next start";
+            return false;
+        }
         bool haveModel = ModelStore.TryFind(model, out _, out _);
         if (!haveModel && !ModelStore.CanDownload(model))
         {

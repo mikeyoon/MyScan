@@ -11,8 +11,8 @@ public enum LlamaBackend { Auto, Cuda, Vulkan }
 /// <summary>
 /// The llama.cpp server that runs the receipt vision model. A llama\ folder next to MyScan.exe holding
 /// llama-server.exe is used as is, for a build of your own. Otherwise the pinned upstream release is
-/// downloaded at startup (<see cref="LlamaDownloadDialog"/>), or on the first receipt if that was cancelled
-/// or failed, into %LocalAppData%\MyScan\llama\&lt;build&gt;-&lt;backend&gt;, verified
+/// downloaded at startup once the user agrees (<see cref="LlamaDownloadDialog"/>), or on the first
+/// receipt if that download failed, into %LocalAppData%\MyScan\llama\&lt;build&gt;-&lt;backend&gt;, verified
 /// against its SHA-256, and only llama-server and the DLLs it loads are kept. Builds and backends
 /// get separate folders because llama-server loads every ggml-*.dll next to it, and a leftover one
 /// from another backend would add the same GPU twice.
@@ -117,12 +117,20 @@ public static class LlamaRuntime
     }
 
     /// <summary>
-    /// Starts installing the server in the background unless that's already happening, for when the
-    /// startup download was cancelled or failed.
+    /// Set when the user declined or cancelled the download at startup: nothing is downloaded until
+    /// MyScan starts again and asks again.
+    /// </summary>
+    public static bool Skipped { get; set; }
+
+    /// <summary>
+    /// Starts installing the server in the background unless that's already happening or the user
+    /// declined it (<see cref="Skipped"/>). For when the startup download failed.
     /// </summary>
     /// <returns>A status line, e.g. "llama.cpp is downloading (40%)".</returns>
     public static string EnsureDownloading(Action<string>? log)
     {
+        if (TryFind(out _)) return $"{Describe()} is installed";
+        if (Skipped) return "llama.cpp isn't installed; MyScan offers it at the next start";
         lock (Gate)
         {
             if (_install is not { IsCompleted: false })
