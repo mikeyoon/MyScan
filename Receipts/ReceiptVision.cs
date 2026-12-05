@@ -7,7 +7,7 @@ using MyScan.Scanner;
 namespace MyScan.Receipts;
 
 /// <summary>
-/// Reads receipt fields with a local vision-language model run by the bundled llama.cpp server
+/// Reads receipt fields with a local vision-language model run by a llama.cpp server
 /// (<see cref="LlamaServer"/>). The model sees the page image, which lets it read checkmarks and
 /// handwritten tips, plus the OCR text as a hint. Output is constrained to a JSON schema.
 /// The model files are found or downloaded by <see cref="ModelStore"/>; Ollama itself is not used.
@@ -29,39 +29,47 @@ public sealed class ReceiptVision(string model)
     public string Model => model;
 
     /// <summary>
-    /// True if the bundled server is present and the model is on disk or can be downloaded.
+    /// True if the llama.cpp server and the model are on disk or can be downloaded.
     /// Does not load or download anything.
     /// </summary>
     /// <param name="note">Why it's unavailable, or a note such as a pending download.</param>
     public bool IsAvailable(out string note)
     {
         note = "";
-        if (!File.Exists(LlamaServer.ExePath))
+        bool haveModel = ModelStore.TryFind(model, out _, out _);
+        if (!haveModel && !ModelStore.CanDownload(model))
         {
-            note = $"{LlamaServer.ExePath} is missing";
+            note = $"model '{model}' is not in {ModelStore.Folder} or Ollama's store";
             return false;
         }
-        if (ModelStore.TryFind(model, out _, out _)) return true;
-        if (ModelStore.CanDownload(model))
-        {
-            note = $"downloads {ModelStore.DownloadSize(model) / 1e9:0.0} GB on the first receipt";
-            return true;
-        }
-        note = $"model '{model}' is not in {ModelStore.Folder} or Ollama's store";
-        return false;
+
+        var downloads = new List<string>();
+        if (!LlamaRuntime.TryFind(out _)) downloads.Add($"{LlamaRuntime.Describe()} ({LlamaRuntime.DownloadSize / 1e6:0} MB)");
+        if (!haveModel) downloads.Add($"the model ({ModelStore.DownloadSize(model) / 1e9:0.0} GB)");
+        if (downloads.Count > 0) note = $"downloads {string.Join(" and ", downloads)} on the first receipt";
+        return true;
     }
 
     /// <summary>
-    /// True if the model files are on disk. Otherwise starts downloading them in the background
-    /// (when the model is downloadable) and returns false with a status line.
+    /// True if the llama.cpp server and the model files are on disk. Otherwise starts downloading
+    /// what's missing in the background (when it's downloadable) and returns false with a status line.
     /// </summary>
     public bool TryPrepare(Action<string>? log, out string status)
     {
         status = "";
-        if (ModelStore.TryFind(model, out _, out _)) return true;
-        status = ModelStore.CanDownload(model)
-            ? ModelStore.EnsureDownloading(model, log)
-            : $"model '{model}' is not in {ModelStore.Folder} or Ollama's store";
+        bool haveModel = ModelStore.TryFind(model, out _, out _);
+        bool haveServer = LlamaRuntime.TryFind(out _);
+        if (haveModel && haveServer) return true;
+        if (!haveModel && !ModelStore.CanDownload(model))
+        {
+            status = $"model '{model}' is not in {ModelStore.Folder} or Ollama's store";
+            return false;
+        }
+
+        var parts = new List<string>();
+        if (!haveServer) parts.Add(LlamaRuntime.EnsureDownloading(log));
+        if (!haveModel) parts.Add(ModelStore.EnsureDownloading(model, log));
+        status = string.Join("; ", parts);
         return false;
     }
 
@@ -241,8 +249,10 @@ public sealed class ReceiptVision(string model)
             if (_server != null && _serverModel == model) return _server;
             if (!ModelStore.TryFind(model, out var weights, out var projector))
                 throw new InvalidOperationException($"model '{model}' is not in {ModelStore.Folder} or Ollama's store");
+            if (!LlamaRuntime.TryFind(out var exe))
+                throw new InvalidOperationException($"llama.cpp is not installed in {LlamaRuntime.Folder}");
             _server?.Stop(); // only one model in VRAM at a time
-            _server = new LlamaServer(weights, projector);
+            _server = new LlamaServer(exe, weights, projector);
             _serverModel = model;
             return _server;
         }

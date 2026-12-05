@@ -28,7 +28,9 @@ Settings and the window size are remembered in `%LOCALAPPDATA%\MyScan\settings.j
 
 ### Receipt vision model
 
-The vision model runs on the bundled llama.cpp server ([llama/](llama/), an upstream CUDA build; see [llama/VERSION.txt](llama/VERSION.txt)). The server starts on the first receipt and stays loaded until MyScan exits. It puts as much of the model on the GPU as fits and keeps the rest in system RAM, which is slower. It runs in a Windows job object, so it is killed even if MyScan crashes.
+The vision model runs on a llama.cpp server ([LlamaRuntime.cs](Receipts/LlamaRuntime.cs)). MyScan downloads llama.cpp v1.1.1 on the first receipt, in the background, into `%LOCALAPPDATA%\MyScan\llama`, and checks it against its SHA-256. If the NVIDIA driver supports CUDA 13, it gets the CUDA build, including NVIDIA's runtime DLLs (661 MB; no CUDA Toolkit needed). Otherwise it gets the Vulkan build (39 MB), which runs on AMD, Intel and older NVIDIA drivers. To choose a build yourself, set `"LlamaBackend"` to `"Cuda"` or `"Vulkan"` in `settings.json`. To use your own llama.cpp build instead, put `llama-server.exe` and its DLLs in a `llama\` folder next to `MyScan.exe`.
+
+The server starts on the first receipt and stays loaded until MyScan exits. It puts as much of the model on the GPU as fits and keeps the rest in system RAM, which is slower. It runs in a Windows job object, so it is killed even if MyScan crashes.
 
 The model files (GGUF weights plus the vision projector) come from `%LOCALAPPDATA%\MyScan\models` or Ollama's model store. If they are missing, they download from Hugging Face in the background, with resume and SHA-256 checks. The default model is `qwen3.6:27b` at 3 bits (a 12.9 GB download, sized for a 16 GB GPU). `bonsai-2.5:27b` (8.3 GB, a little faster but weaker on Korean and Japanese) and `qwen3.5:9b` (6.6 GB) are also available. If no model is available yet, receipts use the OCR rules alone.
 
@@ -38,19 +40,14 @@ Korean, Japanese and Chinese receipts: when the vision model reports KRW, JPY, C
 
 Requires the .NET 8 SDK on Windows x64.
 
-The llama.cpp server binaries aren't in the repo. To get them:
-
-1. From the [llama.cpp b12892 release](https://github.com/ggml-org/llama.cpp/releases/tag/b12892), download `llama-b12892-bin-win-cuda-13.5-x64.zip` and `cudart-llama-bin-win-cuda-13.5-x64.zip`.
-2. Extract `llama-server.exe`, the DLLs it loads (including `libomp.dll`) and the three CUDA runtime DLLs into [llama/](llama/), next to `VERSION.txt`. [VERSION.txt](llama/VERSION.txt) lists the exact files.
-
-This needs an NVIDIA driver new enough for CUDA 13.5, but not the CUDA Toolkit. For other GPUs, use the `-bin-win-vulkan-x64.zip` build instead. Don't mix the two: llama-server loads every `ggml-*.dll` in the folder. Any llama.cpp from b11556 on works; older builds load the `bonsai-2.5:27b` model but produce garbage. Without the binaries, the app still builds and runs, but receipts use the OCR rules alone.
-
 ```
 dotnet build
 dotnet publish -c Release -r win-x64 -p:PublishSingleFile=true
 ```
 
-The single-file publish bundles the OCR models into the executable. The `llama\` folder is copied next to it.
+The single-file publish is a self-contained `MyScan.exe` (about 97 MB) with the .NET runtime and the OCR models inside. llama.cpp and the vision models aren't bundled; MyScan downloads them when it first needs them.
+
+To move to a newer llama.cpp, update `Build` and the zip SHA-256s in [LlamaRuntime.cs](Receipts/LlamaRuntime.cs) from the GitHub release's asset digests. For upstream releases such as v1.1.1, the binaries are attached to the build tag that the release's `nightly-tag.txt` names (b12977). Any build from b11556 on runs `bonsai-2.5:27b`; older builds load it but produce garbage.
 
 ## License
 

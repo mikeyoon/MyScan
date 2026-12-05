@@ -19,12 +19,6 @@
     <PackageReference Include="RapidOcrNet" Version="4.2.0" />
   </ItemGroup>
 
-  <ItemGroup>
-    <!-- llama.cpp server for the receipt vision model, copied to llama\ next to the exe (see llama\VERSION.txt). -->
-    <!-- Kept out of the single-file bundle: the CUDA DLLs are ~800 MB and would be re-extracted to %TEMP%. -->
-    <None Update="llama\**" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
-  </ItemGroup>
-
   <!-- RapidOcrNet copies its models after Publish, which misses the single-file bundle; add them to the bundle instead
        and remove the loose copy. Publish with: dotnet publish -c Release -r win-x64 -p:PublishSingleFile=true -->
   <PropertyGroup Condition="'$(PublishSingleFile)' == 'true'">

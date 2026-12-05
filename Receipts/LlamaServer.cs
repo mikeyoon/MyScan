@@ -7,14 +7,12 @@ using System.Runtime.InteropServices;
 namespace MyScan.Receipts;
 
 /// <summary>
-/// The bundled llama.cpp server (llama\llama-server.exe) serving one vision model on localhost.
+/// The llama.cpp server (found or downloaded by <see cref="LlamaRuntime"/>) serving one vision model on localhost.
 /// Started on first use and kept running for the rest of the session. The process is placed in a
 /// job object that Windows kills when MyScan exits, even on a crash, so the model never stays in VRAM.
 /// </summary>
-public sealed class LlamaServer(string weightsPath, string projectorPath)
+public sealed class LlamaServer(string exePath, string weightsPath, string projectorPath)
 {
-    public static string ExePath => Path.Combine(AppContext.BaseDirectory, "llama", "llama-server.exe");
-
     /// <summary>The server log, overwritten on each start.</summary>
     public static string LogPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MyScan", "llama-server.log");
@@ -74,11 +72,11 @@ public sealed class LlamaServer(string weightsPath, string projectorPath)
         Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
         try { File.Delete(LogPath); } catch (IOException) { }
 
-        var psi = new ProcessStartInfo(ExePath)
+        var psi = new ProcessStartInfo(exePath)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
-            WorkingDirectory = Path.GetDirectoryName(ExePath)!,
+            WorkingDirectory = Path.GetDirectoryName(exePath)!,
         };
         foreach (var arg in new[]
         {
@@ -100,7 +98,7 @@ public sealed class LlamaServer(string weightsPath, string projectorPath)
         }
         catch (Win32Exception e)
         {
-            throw new InvalidOperationException($"Could not start {ExePath}: {e.Message}");
+            throw new InvalidOperationException($"Could not start {exePath}: {e.Message}");
         }
         if (Job.Value != IntPtr.Zero) AssignProcessToJobObject(Job.Value, _process.Handle);
 

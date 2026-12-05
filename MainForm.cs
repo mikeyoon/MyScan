@@ -34,6 +34,8 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
+        Receipts.LlamaRuntime.Preference = _settings.LlamaBackend;
+
         // Scale the fixed sizes below with the display's DPI setting.
         AutoScaleDimensions = new SizeF(96f, 96f);
         AutoScaleMode = AutoScaleMode.Dpi;

@@ -1,6 +1,3 @@
-using System.Net;
-using System.Net.Http.Headers;
-using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 
 namespace MyScan.Receipts;
@@ -18,8 +15,7 @@ public static class ModelStore
         public ModelFile[] Files => [Weights, Projector];
 
         /// <summary>Bytes still to fetch: files not yet on disk, minus what earlier attempts saved.</summary>
-        public long Remaining => Files.Sum(f => File.Exists(FinalPath(f)) ? 0
-            : f.Size - (File.Exists(PartialPath(f)) ? new FileInfo(PartialPath(f)).Length : 0));
+        public long Remaining => Files.Sum(f => HttpDownload.Remaining(FinalPath(f), f.Size));
     }
 
     private static readonly Dictionary<string, Download> Downloads = new()
@@ -41,7 +37,7 @@ public static class ModelStore
                 "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/mmproj-F16.gguf",
                 "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f", 918_166_080)),
         // Q2_0 is the packing for llama.cpp builds without PrismML's CUDA/Metal-only PTQ1_0/PQ2_0 kernels,
-        // which includes the bundled Vulkan build.
+        // which includes the upstream CUDA and Vulkan builds MyScan downloads.
         ["bonsai-2.5:27b"] = new(
             new("Ternary-Bonsai-2.5-27B-Q2_0.gguf",
                 "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-Q2_0.gguf",
@@ -54,7 +50,6 @@ public static class ModelStore
     public static string Folder => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MyScan", "models");
 
-    private static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
     private static readonly object Gate = new();
     private static Task? _download;
     private static long _downloaded, _total;
@@ -114,7 +109,7 @@ public static class ModelStore
             }
 
             foreach (var file in d.Files)
-                await DownloadFile(file, Report);
+                await HttpDownload.FileAsync(file.Url, FinalPath(file), file.Sha256, file.Size, Report);
             log?.Invoke($"Vision model {name} downloaded; it will be used from the next receipt.");
         }
         catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException)
@@ -123,47 +118,7 @@ public static class ModelStore
         }
     }
 
-    /// <summary>Downloads to name.partial (resuming if it exists), verifies the hash, then renames.</summary>
-    /// <param name="report">Called with each count of newly downloaded bytes.</param>
-    private static async Task DownloadFile(ModelFile file, Action<long> report)
-    {
-        var path = FinalPath(file);
-        if (File.Exists(path)) return;
-
-        var partial = PartialPath(file);
-        long have = File.Exists(partial) ? new FileInfo(partial).Length : 0;
-        if (have < file.Size)
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Get, file.Url);
-            if (have > 0) request.Headers.Range = new RangeHeaderValue(have, null);
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
-            response.EnsureSuccessStatusCode();
-            if (response.StatusCode != HttpStatusCode.PartialContent) have = 0; // server ignored the range
-
-            await using var source = await response.Content.ReadAsStreamAsync();
-            await using var target = new FileStream(partial, have > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
-            var buffer = new byte[1 << 20];
-            int read;
-            while ((read = await source.ReadAsync(buffer)) > 0)
-            {
-                await target.WriteAsync(buffer.AsMemory(0, read));
-                report(read);
-            }
-        }
-
-        string hash;
-        await using (var stream = new FileStream(partial, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20))
-            hash = Convert.ToHexString(await SHA256.HashDataAsync(stream)).ToLowerInvariant();
-        if (hash != file.Sha256)
-        {
-            File.Delete(partial);
-            throw new InvalidDataException($"{file.FileName} failed its checksum and was deleted");
-        }
-        File.Move(partial, path);
-    }
-
     private static string FinalPath(ModelFile file) => Path.Combine(Folder, file.FileName);
-    private static string PartialPath(ModelFile file) => FinalPath(file) + ".partial";
 
     /// <summary>Download progress; capped at 99 because a restarted file can push the count past the estimate.</summary>
     private static int Percent() => (int)Math.Min(99, Interlocked.Read(ref _downloaded) * 100 / _total);

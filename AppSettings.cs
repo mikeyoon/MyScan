@@ -10,6 +10,9 @@ public sealed class AppSettings
     public bool Ocr { get; set; } = true;
     public bool ReduceBleedThrough { get; set; }
 
+    /// <summary>llama.cpp build for the receipt vision model: "Auto", "Cuda" or "Vulkan". Set by editing the file.</summary>
+    public Receipts.LlamaBackend LlamaBackend { get; set; } = Receipts.LlamaBackend.Auto;
+
     /// <summary>Window client size in 96-dpi (logical) units; null uses the default.</summary>
     public int? WindowWidth { get; set; }
     public int? WindowHeight { get; set; }

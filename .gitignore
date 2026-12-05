@@ -8,6 +8,5 @@ publish/
 .vscode/
 .idea/
 
-# Prebuilt llama.cpp server: download it as described in llama/VERSION.txt
-llama/*
-!llama/VERSION.txt
+# A local llama.cpp build (optional; MyScan downloads its own, see Receipts/LlamaRuntime.cs)
+llama/
