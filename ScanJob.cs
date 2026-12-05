@@ -10,19 +10,22 @@ public enum ScanPhase { WaitingForPaper, Scanning }
 
 public sealed record ScanProgress(string? Status = null, double? Inches = null, string? Log = null, ScanPhase? Phase = null);
 
-public enum DocumentType { Receipt, Document }
+public enum DocumentType { Receipt, Document, Photo }
 
-/// <param name="Type">Receipt: front only, gray, receipt data. Document: duplex, auto color.</param>
+/// <param name="Type">Receipt: front only, gray, receipt data. Document: duplex, auto color. Photo: front only, 600 dpi color, no processing.</param>
 /// <param name="ReduceBleedThrough">Flatten the background and whiten faint grays.</param>
 public sealed record ScanOptions(DocumentType Type, bool Cleanup = true, bool Ocr = true, bool ReduceBleedThrough = false,
     string VisionModel = ReceiptVision.DefaultModel)
 {
-    /// <summary>300 dpi suits text, receipts and OCR.</summary>
-    public int Dpi => 300;
+    /// <summary>300 dpi suits text, receipts and OCR; photos get the scanner's full 600 dpi.</summary>
+    public int Dpi => Type == DocumentType.Photo ? 600 : 300;
     public bool Duplex => Type == DocumentType.Document;
     /// <summary>Never color: receipts are always 2-bit (or 4-bit for faded print).</summary>
     public bool ForceGray => Type == DocumentType.Receipt;
     public bool ExtractReceiptData => Type == DocumentType.Receipt;
+
+    /// <summary>Photos go to lossless PNG files exactly as scanned, whatever the checkboxes say.</summary>
+    public bool SaveAsPng => Type == DocumentType.Photo;
 
     /// <summary>
     /// Receipts are one-sided thermal print that fades, so keep faint text. Documents use the
@@ -38,51 +41,119 @@ public sealed record ScanOptions(DocumentType Type, bool Cleanup = true, bool Oc
     /// <summary>Drop back sides with no content (only when duplex and cleanup are on).</summary>
     public bool SkipBlankBacks => Duplex && Cleanup;
 
-    /// <summary>My Documents\MyScan\receipts or \documents.</summary>
+    /// <summary>My Documents\MyScan\receipts, \documents or \photos.</summary>
     public string OutputFolder => ScanJob.FolderFor(Type);
 }
 
-/// <summary>Feeds every sheet in the ADF, scans it, and writes one PDF to My Documents\MyScan.</summary>
+/// <summary>Feeds every sheet in the ADF, scans it, and writes one PDF (or one PNG per photo) to My Documents\MyScan.</summary>
 public static class ScanJob
 {
     public static string RootFolder =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "MyScan");
 
     public static string FolderFor(DocumentType type) =>
-        Path.Combine(RootFolder, type == DocumentType.Receipt ? "receipts" : "documents");
+        Path.Combine(RootFolder, type switch
+        {
+            DocumentType.Receipt => "receipts",
+            DocumentType.Photo => "photos",
+            _ => "documents",
+        });
 
-    /// <summary>Creates MyScan, MyScan\receipts and MyScan\documents if they don't exist.</summary>
+    /// <summary>Creates MyScan and its receipts, documents and photos folders if they don't exist.</summary>
     public static void EnsureFolders()
     {
         foreach (var type in Enum.GetValues<DocumentType>())
             Directory.CreateDirectory(FolderFor(type));
     }
 
-    /// <returns>The saved PDF path, or null if the scan was cancelled.</returns>
+    /// <returns>The saved PDF path (the first photo's path for photos), or null if the scan was cancelled.</returns>
     public static string? Run(ScanOptions options, IProgress<ScanProgress> progress, CancellationToken ct)
     {
         void Status(string s) => progress.Report(new ScanProgress(Status: s));
         void Log(string s) => progress.Report(new ScanProgress(Log: s));
 
-        Status("Connecting to scanner...");
-        using var scanner = S1300iScanner.Open(options.Dpi);
-        Log($"Connected: {scanner.Model} ({(scanner.UsbPower ? "USB" : "AC")} power), " +
-            $"{options.Type}: {scanner.Dpi} dpi, {(options.Duplex ? "duplex" : "front only")}, " +
-            $"{(options.ForceGray ? "gray" : "auto color")}");
-
-        Status("Feeding paper...");
-        if (!scanner.FeedPage())
+        // The scanner sometimes doesn't answer the first time after waking up (a USB read times out);
+        // reconnecting works. Nothing has been scanned or written before the first sheet, so retry once.
+        S1300iScanner? opened = null;
+        for (int attempt = 1; ; attempt++)
         {
-            progress.Report(new ScanProgress(Status: "Waiting for paper - load documents into the feeder.", Phase: ScanPhase.WaitingForPaper));
-            do
+            try
             {
-                if (ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(3))) return null; // cancelled, nothing ingested
-            } while (!scanner.FeedPage());
+                opened = Prepare();
+                break;
+            }
+            catch (IOException e) when (attempt == 1 && !ct.IsCancellationRequested)
+            {
+                opened?.Dispose();
+                opened = null;
+                Log($"Scanner didn't respond ({e.Message}); reconnecting...");
+            }
+            catch (OperationCanceledException)
+            {
+                opened?.Dispose();
+                return null;
+            }
         }
-        progress.Report(new ScanProgress(Phase: ScanPhase.Scanning));
+        if (opened == null) return null; // cancelled while waiting for paper, nothing ingested
+        using var scanner = opened;
+
+        S1300iScanner? Prepare()
+        {
+            Status("Connecting to scanner...");
+            opened = S1300iScanner.Open(options.Dpi);
+            Log($"Connected: {opened.Model} ({(opened.UsbPower ? "USB" : "AC")} power), " +
+                $"{options.Type}: {opened.Dpi} dpi, {(options.Duplex ? "duplex" : "front only")}, " +
+                $"{(options.ForceGray ? "gray" : options.SaveAsPng ? "color" : "auto color")}");
+
+            Status("Feeding paper...");
+            if (!opened.FeedPage())
+            {
+                progress.Report(new ScanProgress(Status: "Waiting for paper - load documents into the feeder.", Phase: ScanPhase.WaitingForPaper));
+                do
+                {
+                    if (ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(3)))
+                    {
+                        opened.Dispose();
+                        return null;
+                    }
+                } while (!opened.FeedPage());
+            }
+            progress.Report(new ScanProgress(Phase: ScanPhase.Scanning));
+
+            try
+            {
+                var sw = Stopwatch.StartNew();
+                bool reused = opened.Calibrate(Status, ct);
+                Log($"{(reused ? "Reused calibration" : "Calibrated")} in {sw.Elapsed.TotalSeconds:0.0}s");
+            }
+            catch (OperationCanceledException)
+            {
+                opened.TryEject();
+                throw;
+            }
+            return opened;
+        }
 
         Directory.CreateDirectory(options.OutputFolder);
         var scanName = $"Scan_{DateTime.Now:yyyyMMdd_HHmmss}";
+
+        if (options.SaveAsPng)
+        {
+            using var photos = new PhotoWriter(options.OutputFolder, scanName);
+            try
+            {
+                ScanAllSheets(scanner, pdf: null, photos, options, extractor: null, progress, ct);
+                int count = photos.Count;
+                var firstPhoto = photos.Commit();
+                Log($"{count} photo(s) saved.");
+                return firstPhoto;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+        }
+
         var tempPath = Path.Combine(options.OutputFolder, scanName + ".pdf.partial");
 
         bool completed = false;
@@ -91,18 +162,6 @@ public static class ScanJob
             List<(int Page, ReceiptData Data)> receipts;
             using (var pdf = new PdfWriter(File.Create(tempPath)))
             {
-                try
-                {
-                    var sw = Stopwatch.StartNew();
-                    bool reused = scanner.Calibrate(Status, ct);
-                    Log($"{(reused ? "Reused calibration" : "Calibrated")} in {sw.Elapsed.TotalSeconds:0.0}s");
-                }
-                catch (OperationCanceledException)
-                {
-                    scanner.TryEject();
-                    throw;
-                }
-
                 ReceiptExtractor? extractor = null;
                 if (options.ExtractReceiptData)
                 {
@@ -114,7 +173,7 @@ public static class ScanJob
                     extractor = new ReceiptExtractor(available ? vision : null);
                 }
 
-                receipts = ReceiptExtractor.MergeSameTransaction(ScanAllSheets(scanner, pdf, options, extractor, progress, ct));
+                receipts = ReceiptExtractor.MergeSameTransaction(ScanAllSheets(scanner, pdf, photos: null, options, extractor, progress, ct));
                 ReceiptMetadata.Apply(pdf.Info, receipts);
                 pdf.Finish();
                 Log($"{pdf.PageCount} page(s) saved.");
@@ -137,12 +196,14 @@ public static class ScanJob
         }
     }
 
+    private static OcrLanguage _receiptOcrLanguage = OcrLanguage.Latin;
+
     /// <summary>
     /// Scans until the feeder is empty. Sheet N is processed (cleanup, OCR, receipt data, compression)
     /// in the background while sheet N+1 scans.
     /// </summary>
     /// <returns>Receipt data for each page that looked like a receipt (page number, data).</returns>
-    private static List<(int Page, ReceiptData Data)> ScanAllSheets(S1300iScanner scanner, PdfWriter pdf, ScanOptions options,
+    private static List<(int Page, ReceiptData Data)> ScanAllSheets(S1300iScanner scanner, PdfWriter? pdf, PhotoWriter? photos, ScanOptions options,
         ReceiptExtractor? extractor, IProgress<ScanProgress> progress, CancellationToken ct)
     {
         void Status(string s) => progress.Report(new ScanProgress(Status: s));
@@ -156,6 +217,9 @@ public static class ScanJob
         int sheetNo = 0;
         Task? processTask = null;
         var receipts = new List<(int, ReceiptData)>();
+        // OCR language for the next page: the last receipt's, kept across scans until MyScan exits, since
+        // a trip's receipts are often scanned one at a time. Pages are processed one at a time, so there's no race on it.
+        var ocrLanguage = _receiptOcrLanguage;
 
         try
         {
@@ -185,6 +249,13 @@ public static class ScanJob
                 void ProcessPage(ScannedPage page, string label, bool isBack)
                 {
                     var psw = Stopwatch.StartNew();
+                    if (photos != null)
+                    {
+                        photos.AddPage(page);
+                        Log($"{label}: {page.Height / (double)page.Dpi:0.0} in, scan {scanTime.TotalSeconds:0.0}s, save {psw.Elapsed.TotalSeconds:0.0}s");
+                        return;
+                    }
+
                     var output = page;
                     string cleanup = "";
                     if (options.Cleanup)
@@ -220,7 +291,7 @@ public static class ScanJob
                     if (options.Ocr || extractor != null)
                     {
                         progress.Report(new ScanProgress(Status: $"Recognizing text: {label.ToLowerInvariant()}..."));
-                        words = PageOcr.Recognize(output);
+                        words = PageOcr.Recognize(output, extractor != null ? ocrLanguage : OcrLanguage.Latin);
                         ocr = $", {words.Count} words";
                     }
 
@@ -235,17 +306,24 @@ public static class ScanJob
                         }
                     }
 
-                    int pageNumber = pdf.PageCount + 1;
+                    int pageNumber = pdf!.PageCount + 1;
                     string receipt = "";
                     if (extractor != null && words!.Count > 0)
                     {
                         progress.Report(new ScanProgress(Status: $"Reading receipt details: {label.ToLowerInvariant()}..."));
-                        var data = extractor.Extract(output, words, Log);
+                        var (data, text) = extractor.Extract(output, new OcrText(words, ocrLanguage),
+                            language => PageOcr.Recognize(output, language), Log);
+                        if (text.Language != ocrLanguage)
+                        {
+                            ocr = $", {text.Words.Count} words ({text.Language} OCR)";
+                            ocrLanguage = _receiptOcrLanguage = text.Language;
+                        }
+                        words = text.Words.ToList();
                         // Only keep pages that look like receipts (a total was found).
                         if (data.Total != null)
                         {
                             receipts.Add((pageNumber, data));
-                            receipt = $", receipt {data.Merchant ?? "?"} {data.Date ?? "?"} {data.FinalAmount:0.00}{(data.NeedsReview ? " (needs review)" : "")}";
+                            receipt = $", receipt {data.Merchant ?? "?"}{(data.Location is { } loc ? $" ({loc})" : "")} {data.Date ?? "?"} {data.FinalAmount:0.00}{(data.NeedsReview ? " (needs review)" : "")}";
                         }
                     }
 

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using MyScan.Scanner;
 
 namespace MyScan;
@@ -75,15 +76,15 @@ public sealed class MainForm : Form
         Controls.Add(layout);
 
         // Item order matches DocumentType.
-        _docType.Items.AddRange(new object[] { "Receipt", "Document" });
+        _docType.Items.AddRange(new object[] { "Receipt", "Document", "Photo" });
         _docType.SelectedIndex = Enum.IsDefined(_settings.DocumentType) ? (int)_settings.DocumentType : 0;
         _cleanup.Checked = _settings.Cleanup;
         _ocr.Checked = _settings.Ocr;
         _bleed.Checked = _settings.ReduceBleedThrough;
-        _bleed.Enabled = BleedApplies;
+        UpdateOptionsEnabled(scanning: false);
 
         // Remember choices as soon as they change.
-        _docType.SelectedIndexChanged += (_, _) => { _bleed.Enabled = BleedApplies; SaveSettings(); };
+        _docType.SelectedIndexChanged += (_, _) => { UpdateOptionsEnabled(scanning: false); SaveSettings(); };
         _cleanup.CheckedChanged += (_, _) => SaveSettings();
         _ocr.CheckedChanged += (_, _) => SaveSettings();
         _bleed.CheckedChanged += (_, _) => SaveSettings();
@@ -96,7 +97,8 @@ public sealed class MainForm : Form
         {
             ScanJob.EnsureFolders();
             AddLog($"Saving to {ScanJob.RootFolder}");
-            WarnIfScanSnapRunning();
+            // Shown once the window is up, so the question has a visible owner.
+            BeginInvoke(OfferToCloseScanSnap);
 
             // The scanner's own Scan button starts a scan just like the Scan button here.
             _button = new ScanButtonWatcher();
@@ -118,6 +120,7 @@ public sealed class MainForm : Form
 
     private async Task ScanAsync()
     {
+        OfferToCloseScanSnap(); // it may have started since MyScan did (e.g. after the scanner was plugged in)
         _cts = new CancellationTokenSource();
         SetScanning(true);
         var options = new ScanOptions((DocumentType)_docType.SelectedIndex, Cleanup: _cleanup.Checked, Ocr: _ocr.Checked, ReduceBleedThrough: _bleed.Checked);
@@ -176,15 +179,23 @@ public sealed class MainForm : Form
     /// <summary>Bleed-through reduction is for documents only (see <see cref="ScanOptions.ApplyBleedThroughReduction"/>).</summary>
     private bool BleedApplies => _docType.SelectedIndex == (int)DocumentType.Document;
 
+    /// <summary>Photos are saved as scanned, so straightening and OCR don't apply. The checkboxes keep their values for the other types.</summary>
+    private bool ProcessingApplies => _docType.SelectedIndex != (int)DocumentType.Photo;
+
+    private void UpdateOptionsEnabled(bool scanning)
+    {
+        _cleanup.Enabled = !scanning && ProcessingApplies;
+        _ocr.Enabled = !scanning && ProcessingApplies;
+        _bleed.Enabled = !scanning && BleedApplies;
+    }
+
     private void SetScanning(bool scanning)
     {
         _waitingForPaper = false;
         _scanButton.Enabled = !scanning;
         _cancelButton.Enabled = scanning;
         _docType.Enabled = !scanning;
-        _cleanup.Enabled = !scanning;
-        _ocr.Enabled = !scanning;
-        _bleed.Enabled = !scanning && BleedApplies;
+        UpdateOptionsEnabled(scanning);
         // Page length isn't known until the paper ends, so show activity rather than a percentage.
         _progress.Style = scanning ? ProgressBarStyle.Marquee : ProgressBarStyle.Blocks;
         _progress.Value = 0;
@@ -212,15 +223,45 @@ public sealed class MainForm : Form
             Process.Start(new ProcessStartInfo(_lastPath) { UseShellExecute = true });
     }
 
-    private void WarnIfScanSnapRunning()
+    /// <summary>Set when the user chose to keep ScanSnap running; not asked again until MyScan restarts.</summary>
+    private bool _keepScanSnap;
+
+    /// <summary>
+    /// If ScanSnap Manager/Home is running, asks whether to close it (see <see cref="ScanSnapSoftware"/>).
+    /// Its monitor and services talk to the same scanner and can make scans fail.
+    /// </summary>
+    private void OfferToCloseScanSnap()
     {
-        // ScanSnap's monitor talks to the same device; Windows does not stop two programs
-        // from sharing it, so its traffic could interleave with ours mid-scan.
-        var running = Process.GetProcesses()
-            .Where(p => p.ProcessName.StartsWith("PfuSs", StringComparison.OrdinalIgnoreCase))
-            .Select(p => p.ProcessName).Distinct().ToList();
-        if (running.Count > 0)
-            AddLog($"Warning: ScanSnap software is running ({string.Join(", ", running)}). Quit it from the tray if scans fail.");
+        var found = ScanSnapSoftware.Find();
+        if (found.Count == 0) return;
+        var names = found.Select(f => f.Process.ProcessName).Distinct().ToList();
+
+        if (_keepScanSnap)
+        {
+            foreach (var (p, _) in found) p.Dispose();
+            AddLog($"Warning: ScanSnap software is running ({string.Join(", ", names)}). Scans may fail.");
+            return;
+        }
+
+        var message = new StringBuilder("ScanSnap software is running. It talks to the same scanner and can make scans fail or stop responding:\n\n");
+        foreach (var name in names) message.Append("    ").Append(name).Append('\n');
+        message.Append("\nClose it now?");
+        if (found.Any(f => f.Service))
+            message.Append("\n\nStopping its background service needs administrator permission, so Windows will ask.");
+        message.Append("\n\nScanSnap starts again the next time you sign in to Windows.");
+
+        if (MessageBox.Show(this, message.ToString(), Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+        {
+            UseWaitCursor = true;
+            try { AddLog(ScanSnapSoftware.Stop(found)); }
+            finally { UseWaitCursor = false; }
+        }
+        else
+        {
+            foreach (var (p, _) in found) p.Dispose();
+            _keepScanSnap = true;
+            AddLog($"Warning: ScanSnap software is still running ({string.Join(", ", names)}). Scans may fail.");
+        }
     }
 
     private void OnFormClosing(object? sender, FormClosingEventArgs e)

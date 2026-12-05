@@ -18,7 +18,7 @@ public static class PageOcr
     private const double OverlapInches = 1.0;
 
     private static readonly object Gate = new();
-    private static RapidOcr? _engine;
+    private static readonly Dictionary<OcrLanguage, RapidOcr> Engines = new();
 
     /// <summary>Keep native resolution (no 1024px cap); return per-word boxes.</summary>
     private static readonly RapidOcrOptions Options = RapidOcrOptions.Default with
@@ -28,11 +28,16 @@ public static class PageOcr
         ReturnWordBox = true,
     };
 
-    public static List<OcrWord> Recognize(ScannedPage page)
+    /// <param name="language">
+    /// The recognition model to use. Other than <see cref="OcrLanguage.Latin"/>, it must be on disk
+    /// (<see cref="OcrModels.Ensure"/>).
+    /// </param>
+    public static List<OcrWord> Recognize(ScannedPage page, OcrLanguage language = OcrLanguage.Latin)
     {
         lock (Gate)
         {
-            _engine ??= CreateEngine();
+            if (!Engines.TryGetValue(language, out var engine))
+                Engines[language] = engine = CreateEngine(language);
 
             int stripH = (int)(StripInches * page.Dpi);
             int overlap = (int)(OverlapInches * page.Dpi);
@@ -49,7 +54,7 @@ public static class PageOcr
                 int ownBottom = top + h - (last ? 0 : overlap / 2);
 
                 using var bmp = ToBitmap(page, top, h);
-                var result = _engine.Detect(bmp, Options);
+                var result = engine.Detect(bmp, Options);
 
                 foreach (var block in result.TextBlocks)
                 {
@@ -57,7 +62,8 @@ public static class PageOcr
                     double centerY = top + block.BoxPoints.Average(p => p.Y);
                     if (centerY < ownTop || centerY >= ownBottom) continue;
 
-                    var parts = block.WordResults is { Length: > 0 } wr
+                    // Chinese and Japanese have no spaces, so the "words" are single characters; keep the line whole.
+                    var parts = language != OcrLanguage.ChineseJapanese && block.WordResults is { Length: > 0 } wr
                         ? wr.Select(w => (w.Text, w.Score, w.BoxPoints)).ToList()
                         : new() { (block.Text, block.CharScores is { Length: > 0 } s ? s.Average() : block.BoxScore, block.BoxPoints) };
 
@@ -77,17 +83,20 @@ public static class PageOcr
         }
     }
 
-    private static RapidOcr CreateEngine()
+    private static RapidOcr CreateEngine(OcrLanguage language)
     {
-        // Bundled PP-OCRv5 latin models, copied to models/v5 next to the exe. The library's
-        // default paths are relative to the current directory, so resolve them explicitly.
+        // Detector and orientation classifier are the bundled PP-OCRv5 ones, copied to models/v5 next
+        // to the exe; they work for every script. The library's default paths are relative to the
+        // current directory, so resolve them explicitly.
+        if (!OcrModels.TryFind(language, out var recPath, out var keysPath))
+            throw new InvalidOperationException($"the {language} OCR model is not in {OcrModels.Folder}");
         var dir = Path.Combine(AppContext.BaseDirectory, "models", "v5");
         var engine = new RapidOcr();
         engine.InitModels(
             detPath: Path.Combine(dir, "ch_PP-OCRv5_mobile_det.onnx"),
             clsPath: Path.Combine(dir, "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx"),
-            recPath: Path.Combine(dir, "latin_PP-OCRv5_rec_mobile_infer.onnx"),
-            keysPath: Path.Combine(dir, "ppocrv5_latin_dict.txt"));
+            recPath: recPath,
+            keysPath: keysPath);
         return engine;
     }
 

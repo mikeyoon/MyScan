@@ -14,7 +14,7 @@ namespace MyScan.Receipts;
 /// </summary>
 public sealed class ReceiptVision(string model)
 {
-    public const string DefaultModel = "qwen3.5:9b";
+    public const string DefaultModel = "qwen3.6:27b";
 
     /// <summary>Longest image side sent to the model; receipts stay legible well below scan resolution.</summary>
     private const int MaxImageSide = 2560;
@@ -67,17 +67,39 @@ public sealed class ReceiptVision(string model)
 
     public ReceiptData Extract(ScannedPage page, IReadOnlyList<string> ocrLines, Action<string>? log = null)
     {
+        var json = Ask(page, Prompt + "\n\nOCR text (may contain errors):\n" + string.Join("\n", ocrLines), "receipt", Schema, 512, log);
+
+        return new ReceiptData
+        {
+            Source = "vision",
+            Merchant = Str(json, "merchant"),
+            Location = Str(json, "location"),
+            Date = Str(json, "date"),
+            Time = Str(json, "time"),
+            Subtotal = Num(json, "subtotal"),
+            Tax = Num(json, "tax"),
+            Total = Num(json, "total"),
+            Tip = Num(json, "tip"),
+            TotalWithTip = Num(json, "total_with_tip"),
+            CardLast4 = Str(json, "card_last4"),
+            Currency = Str(json, "currency"),
+            Category = Str(json, "category") is { } c && ReceiptData.Categories.Contains(c) ? c : null,
+        };
+    }
+
+    private JsonObject Ask(ScannedPage page, string text, string schemaName, string schema, int maxTokens, Action<string>? log)
+    {
         var baseUrl = Server().EnsureStarted(log);
 
         var request = new JsonObject
         {
             ["temperature"] = 0,
-            ["max_tokens"] = 512,
+            ["max_tokens"] = maxTokens,
             ["chat_template_kwargs"] = new JsonObject { ["enable_thinking"] = false },
             ["response_format"] = new JsonObject
             {
                 ["type"] = "json_schema",
-                ["json_schema"] = new JsonObject { ["name"] = "receipt", ["schema"] = JsonNode.Parse(Schema) },
+                ["json_schema"] = new JsonObject { ["name"] = schemaName, ["schema"] = JsonNode.Parse(schema) },
             },
             ["messages"] = new JsonArray
             {
@@ -97,7 +119,7 @@ public sealed class ReceiptVision(string model)
                         new JsonObject
                         {
                             ["type"] = "text",
-                            ["text"] = Prompt + "\n\nOCR text (may contain errors):\n" + string.Join("\n", ocrLines),
+                            ["text"] = text,
                         },
                     },
                 },
@@ -111,42 +133,68 @@ public sealed class ReceiptVision(string model)
 
         var content = JsonNode.Parse(body)?["choices"]?[0]?["message"]?["content"]?.GetValue<string>()
             ?? throw new InvalidOperationException("llama-server response had no message content.");
-        var json = JsonNode.Parse(content)!.AsObject();
-
-        return new ReceiptData
-        {
-            Source = "vision",
-            Merchant = Str(json, "merchant"),
-            Date = Str(json, "date"),
-            Time = Str(json, "time"),
-            Subtotal = Num(json, "subtotal"),
-            Tax = Num(json, "tax"),
-            Total = Num(json, "total"),
-            Tip = Num(json, "tip"),
-            TotalWithTip = Num(json, "total_with_tip"),
-            CardLast4 = Str(json, "card_last4"),
-            Currency = Str(json, "currency"),
-            Category = Str(json, "category") is { } c && ReceiptData.Categories.Contains(c) ? c : null,
-        };
+        return JsonNode.Parse(content)!.AsObject();
     }
 
     private const string Prompt =
         """
         Extract the transaction details from this scanned receipt. The image is the source of truth;
         use the OCR text only to help read small print.
-        - merchant: the business name as printed (not a table, check, or order number).
-        - date: transaction date as YYYY-MM-DD. time: transaction time as 24-hour HH:MM.
-        - subtotal, tax, total: printed amounts; total is the amount before any tip. On a card or
-          signature slip that only shows one amount, that is the total; leave subtotal and tax null.
-          Some receipts list Subtotal, Tax and Tip and then a Total that already includes the tip. On
-          those, total is the amount before the tip (subtotal plus tax), total_with_tip is the printed
-          Total, and the tip must not be added again.
+        - merchant: the business name alone, without its branch or location: IKEA, IN-N-OUT BURGER,
+          UNIQLO, 현대백화점, スシロー. Not a table, check, or order number.
+          - Where to look: the name is often a large logo at the top (e.g. スシロー). Use the name
+            customers know, not the operating company (에프알엘코리아(주), 한무쇼핑(주), SA DE CV, Inc.).
+          - Spelling: copy the name as the image shows it. The OCR text often swaps similar-looking
+            characters (아/이, 어/여, ー/一, 0/O); when it disagrees with the image, follow the image.
+          - Leave out words for a counter or department of the business (チケット売場, ticket office,
+            매표소, 売店): Tokyo Tower's ticket booth is TOKYO TOWER (or 東京タワー).
+          - Malls and department stores: when a mall or department store prints the receipt for a
+            store or brand counter inside it, the merchant is that store or brand, e.g. the name on a
+            Korean 매장: or 계산: line or a Japanese テナント/店舗 line: merchant 강남교자, not 스타필드
+            or Starfield; merchant 오니츠카타이거 (계산: 오니츠카타이거), not 롯데쇼핑 or LOTTE. If that
+            line is unreadable, the store name is often printed again after the cashier number
+            (캐셔No:510001 store-name). Only when no store or brand is printed is the department
+            store itself the merchant, by its customer name: 롯데백화점 (printed as 롯데쇼핑(주)),
+            현대백화점 (printed as 한무쇼핑(주)).
+          - Korean card slips (매출전표): the merchant is the first line of the merchant block below the
+            title, next to the business number (e.g. 726-03-01548); the line below it is the owner's
+            name, not the merchant.
+          - Never give the branch as the merchant. If the name itself is worn or unreadable, use null;
+            do not use a fragment.
+        - location: the branch or place that tells this store apart from others of the same business,
+          or null: Emeryville, MILPITAS, 스타필드 코엑스몰점, 무역센터점, aune有楽町店, 芝大門店. A line
+          ending in 店 or 점 is usually the branch. For a store inside a mall or department store, the
+          location is the mall or department store with its branch (스타필드 코엑스몰, 롯데백화점
+          잠실점, 현대백화점 무역센터점). A store number or place printed on its own line under the name is the
+          branch (Costco's "Richmond #482"). Null when the only candidate is in the street address
+          lines, or is the merchant's own name again (店舗名:東京タワー on Tokyo Tower's receipt is
+          not a branch).
+        - date: transaction date as YYYY-MM-DD. time: transaction time as 24-hour HH:MM;
+          when both an order time (Ordered:) and a payment time are printed, use the payment time.
+          Korean and Japanese receipts print the year first: 26/11/23 or 26-11-23 is 2026-11-23.
+        - subtotal, tax, total: printed amounts; total is the amount before any tip. Subtotal is only
+          a printed subtotal line: never add up the items yourself, and leave it null if there is none.
+          On a card or signature slip that only shows one amount, that is the total; leave subtotal
+          and tax null. Some receipts list Subtotal, Tax and Tip and then a Total that already includes
+          the tip. On those, total is the amount before the tip (subtotal plus tax), total_with_tip is
+          the printed Total, and the tip must not be added again.
+          Korean receipts: subtotal is the pre-tax amount line (과세물품가액, 부가세물품가액, 공급가액 or 과세상품금액),
+          tax is 부가세 or 부가가치세, total is 합계 or 결제금액; 소계 there usually already includes the
+          tax, so it is not the subtotal. Japanese receipts: total is 合計; tax is 消費税 (or 内税, the
+          tax included in prices); subtotal is the pre-tax amount (外税 receipts' 小計, or a 税抜 line),
+          and null on 内税 receipts that print no pre-tax amount.
+          Won and yen have no cents: 65,000 is sixty-five thousand.
         - tip: the tip the customer chose. If one of several printed tip options is checked, circled
           or marked, use that option's tip amount. If a tip is handwritten, read it. Null if no tip
           was chosen or written.
         - total_with_tip: the final amount including the tip (handwritten, or the marked option's
-          total). Null if there is no tip.
-        - card_last4: last four digits of the payment card, if shown. currency: ISO code, e.g. USD.
+          total). Null if there is no tip. On slips with "+ Tip: ____" and "= Total: ____" lines,
+          people often leave the tip line blank and only write the final amount on the Total line:
+          that handwritten amount is total_with_tip, and the tip is the difference.
+        - card_last4: the last four digits of the payment card number. Card numbers are usually
+          masked except those four (XXXX9680 gives 9680). Null if the last four digits are not all
+          printed, e.g. 41472025****968*, where the final digit is masked.
+          currency: ISO code, e.g. USD, KRW, JPY.
         - category: the kind of business, judged from the merchant and the items bought:
           restaurant (restaurants, cafes, bars, fast food, food delivery);
           grocery (supermarkets, ethnic and specialty food markets, butchers, bakeries selling groceries);
@@ -164,6 +212,7 @@ public sealed class ReceiptVision(string model)
           "type": "object",
           "properties": {
             "merchant": { "type": ["string", "null"] },
+            "location": { "type": ["string", "null"] },
             "date": { "type": ["string", "null"] },
             "time": { "type": ["string", "null"] },
             "subtotal": { "type": ["number", "null"] },
@@ -175,7 +224,7 @@ public sealed class ReceiptVision(string model)
             "currency": { "type": ["string", "null"] },
             "category": { "enum": ["restaurant", "general_retail", "home_improvement", "grocery", "medical", "other"] }
           },
-          "required": ["merchant", "date", "time", "subtotal", "tax", "total", "tip", "total_with_tip", "card_last4", "currency", "category"]
+          "required": ["merchant", "location", "date", "time", "subtotal", "tax", "total", "tip", "total_with_tip", "card_last4", "currency", "category"]
         }
         """;
 

@@ -25,6 +25,14 @@ public static class ModelStore
     private static readonly Dictionary<string, Download> Downloads = new()
     {
         // The projector is saved under a model-specific name; upstream every unsloth repo calls it mmproj-F16.gguf.
+        // Unsloth's dynamic 3-bit: the largest Qwen3.6-27B that fits a 16 GB GPU with the projector.
+        ["qwen3.6:27b"] = new(
+            new("Qwen3.6-27B-UD-IQ3_XXS.gguf",
+                "https://huggingface.co/unsloth/Qwen3.6-27B-GGUF/resolve/main/Qwen3.6-27B-UD-IQ3_XXS.gguf",
+                "5d591dd11918e196a7b7c9d2f02e4390e7264960eb354c72d65e81a9331978f5", 11_994_777_824),
+            new("Qwen3.6-27B-mmproj-F16.gguf",
+                "https://huggingface.co/unsloth/Qwen3.6-27B-GGUF/resolve/main/mmproj-F16.gguf",
+                "eacf610d1ee4bd5ed0197a0777dd8f4fceb8eefa27009067c7d496cb68fbde45", 927_607_360)),
         ["qwen3.5:9b"] = new(
             new("Qwen3.5-9B-Q4_K_M.gguf",
                 "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
@@ -32,13 +40,14 @@ public static class ModelStore
             new("Qwen3.5-9B-mmproj-F16.gguf",
                 "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/mmproj-F16.gguf",
                 "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f", 918_166_080)),
-        // The same files as Ollama's bonsai-2:27b, whose blobs are named by these hashes.
-        ["bonsai-2:27b"] = new(
-            new("Ternary-Bonsai-2-27B-Q2_0-prism-fork-required.gguf",
-                "https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf-dev/resolve/main/Ternary-Bonsai-2-27B-Q2_0-prism-fork-required.gguf",
-                "4f99aed01b8a877e153f9aa6569a4440fe17c59701cc0953e36d7f460549e70e", 7_626_008_928),
-            new("Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf",
-                "https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf",
+        // Q2_0 is the packing for llama.cpp builds without PrismML's CUDA/Metal-only PTQ1_0/PQ2_0 kernels,
+        // which includes the bundled Vulkan build.
+        ["bonsai-2.5:27b"] = new(
+            new("Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+                "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+                "84496171ca79d4d33fb45612a2afd8303ec494baf916281023b7dc9cb3b3b9fa", 7_673_194_848),
+            new("Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf",
+                "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf",
                 "6807ede61d570bb86ba34b756a0fa109edc33668604de867c6ea6d8f1d631903", 629_246_976)),
     };
 

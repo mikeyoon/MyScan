@@ -39,6 +39,7 @@ public static class ReceiptMetadata
             if (!string.IsNullOrEmpty(value)) info[key] = value;
         }
         Put("Merchant", r.Merchant);
+        Put("Location", r.Location);
         Put("TransactionDate", r.Date);
         Put("TransactionTime", r.Time);
         Put("Subtotal", money(r.Subtotal));

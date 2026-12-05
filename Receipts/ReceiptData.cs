@@ -5,7 +5,10 @@ namespace MyScan.Receipts;
 /// <summary>Fields extracted from one receipt page. Amounts are in the receipt's currency.</summary>
 public sealed class ReceiptData
 {
+    /// <summary>The business name alone, e.g. "スシロー" or "IKEA".</summary>
     public string? Merchant { get; set; }
+    /// <summary>The branch or location printed with the name, e.g. "aune有楽町店" or "Emeryville".</summary>
+    public string? Location { get; set; }
     /// <summary>ISO date, yyyy-MM-dd.</summary>
     public string? Date { get; set; }
     /// <summary>24-hour time, HH:mm.</summary>

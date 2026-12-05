@@ -83,11 +83,12 @@ public sealed class LlamaServer(string weightsPath, string projectorPath)
         foreach (var arg in new[]
         {
             "-m", weightsPath, "--mmproj", projectorPath,
-            "-ngl", "99",                 // whole model on the GPU
+            // As much as fits on the GPU; the rest (MoE expert weights first) stays in system RAM.
+            "--fit", "on",
             "-c", ContextSize.ToString(),
             "-np", "1",                   // one receipt at a time
             "--host", "127.0.0.1", "--port", port.ToString(),
-            "--no-webui", "--log-file", LogPath,
+            "--no-ui", "--log-file", LogPath,
         })
             psi.ArgumentList.Add(arg);
 
