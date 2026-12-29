@@ -13,6 +13,12 @@ public sealed class AppSettings
     /// <summary>llama.cpp build for the receipt vision model: "Auto", "Cuda" or "Vulkan". Set by editing the file.</summary>
     public Receipts.LlamaBackend LlamaBackend { get; set; } = Receipts.LlamaBackend.Auto;
 
+    /// <summary>
+    /// Per-channel gains that neutralize the scanner's color cast, e.g. { "Red": 1.12, "Green": 1.035, "Blue": 1.0 }.
+    /// Null uses <see cref="Imaging.ColorGains.Default"/>; { 1, 1, 1 } turns the correction off. Set by editing the file.
+    /// </summary>
+    public Imaging.ColorGains? ColorGains { get; set; }
+
     /// <summary>Window client size in 96-dpi (logical) units; null uses the default.</summary>
     public int? WindowWidth { get; set; }
     public int? WindowHeight { get; set; }

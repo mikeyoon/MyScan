@@ -23,7 +23,7 @@ public static class PageCleanup
     public static ScannedPage Process(ScannedPage page, out string summary)
     {
         var straightened = Straighten(page, out summary);
-        AutoLevels(straightened);
+        summary += ", " + AutoLevels(straightened);
         return straightened;
     }
 
@@ -401,7 +401,7 @@ public static class PageCleanup
     // =========================================================================
 
     /// <summary>Maps the page's paper white to 255 and its darkest ink toward 0, in place.</summary>
-    private static void AutoLevels(ScannedPage page)
+    private static string AutoLevels(ScannedPage page)
     {
         var hist = new int[256];
         var px = page.Bgr;
@@ -423,6 +423,9 @@ public static class PageCleanup
         }
         black = Math.Clamp(black, 0, white - 100);
 
+        // One curve for all channels, so the paper keeps its color. The scanner's own color cast
+        // is removed earlier by ColorBalance.
+        string paper = PaperColor(page, peak);
         var lut = new byte[256];
         for (int i = 0; i < 256; i++)
         {
@@ -430,5 +433,29 @@ public static class PageCleanup
             lut[i] = (byte)Math.Round(Math.Pow(t, Gamma) * 255);
         }
         for (int i = 0; i < count * 3; i++) px[i] = lut[px[i]];
+        return paper;
+    }
+
+    /// <summary>
+    /// Describes the paper's average color (pixels near the brightness peak) and its cast: the spread
+    /// between the brightest and darkest channel relative to luminance. White paper should read
+    /// near 0% once <see cref="ColorBalance"/> has run; use it to check or retune the fixed gains.
+    /// </summary>
+    private static string PaperColor(ScannedPage page, int peak)
+    {
+        var px = page.Bgr;
+        int count = page.Width * page.Height;
+        double sb = 0, sg = 0, sr = 0, sl = 0;
+        long n = 0;
+        for (int i = 0; i < count * 3; i += 3 * 4)
+        {
+            int l = AutoColor.Luma(px[i + 2], px[i + 1], px[i]);
+            if (Math.Abs(l - peak) > 3) continue;
+            sb += px[i]; sg += px[i + 1]; sr += px[i + 2]; sl += l;
+            n++;
+        }
+        if (n < 1000 || sl == 0) return "paper color not measured";
+        double spread = Math.Max(sr, Math.Max(sg, sb)) / sl - Math.Min(sr, Math.Min(sg, sb)) / sl;
+        return $"paper RGB {sr / n:0}/{sg / n:0}/{sb / n:0} (cast {spread:P1})";
     }
 }

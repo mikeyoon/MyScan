@@ -9,10 +9,10 @@ A Vibe-coded Windows app for the Fujitsu ScanSnap S1300i that replaces ScanSnap'
 3. Choose a document type:
    - **Receipt**: front side only, grayscale, with receipt data extracted. Saved as `Documents\MyScan\receipts\<Merchant>_<yyyy-MM-dd>.pdf`. The merchant is the business name alone; the branch or location goes in the PDF's metadata, not the file name.
    - **Document**: duplex, auto color, with blank backs skipped. Saved as `Documents\MyScan\documents\Scan_<timestamp>.pdf`.
-   - **Photo**: front side only, 600 dpi color, with no cropping, OCR or other processing. Each photo is saved as its own lossless PNG, ready for your own editing: `Documents\MyScan\photos\Scan_<timestamp>.png`, or `Scan_<timestamp>_001.png` and so on when a batch has several sheets.
+   - **Photo**: front side only, 600 dpi color, with no cropping, OCR or other processing beyond the scanner color correction. Each photo is saved as its own lossless PNG, ready for your own editing: `Documents\MyScan\photos\Scan_<timestamp>.png`, or `Scan_<timestamp>_001.png` and so on when a batch has several sheets.
 4. Options: **Straighten & crop** and **OCR text layer** (not for photos), and **Reduce bleed-through** (documents only).
 
-Settings and the window size are remembered in `%LOCALAPPDATA%\MyScan\settings.json`.
+Settings and the window size are remembered in `%LOCALAPPDATA%\MyScan\settings.json`. To retune the scanner color correction, add `"ColorGains": { "Red": 1.123, "Green": 1.035, "Blue": 1.0 }` there with your own values; `{ 1, 1, 1 }` turns it off. Each page's log line shows its paper color and cast, which should be near 0% for white paper.
 
 ## How it works
 
@@ -20,7 +20,7 @@ Settings and the window size are remembered in `%LOCALAPPDATA%\MyScan\settings.j
 |---|---|---|
 | Scanner | [Scanner/](Scanner/) | Talks to the S1300i through Windows' built-in `usbscan.sys` (no vendor driver). The protocol, calibration and constants are ported from the SANE `epjitsu` backend. A watcher polls the hardware Scan button while the app is idle. |
 | Pipeline | [ScanJob.cs](ScanJob.cs) | Feeds sheets until the feeder is empty. Sheet N is processed in the background while sheet N+1 scans. The PDF is written to a `.partial` file and renamed only when the scan finishes, so a cancelled scan leaves nothing behind. |
-| Cleanup | [Imaging/PageCleanup.cs](Imaging/PageCleanup.cs), [BleedThrough.cs](Imaging/BleedThrough.cs) | Finds the paper against the gray backing, deskews and crops it in one resample, then applies auto levels. Bleed-through reduction flattens the background and whitens faint grays. |
+| Cleanup | [Imaging/ColorBalance.cs](Imaging/ColorBalance.cs), [PageCleanup.cs](Imaging/PageCleanup.cs), [BleedThrough.cs](Imaging/BleedThrough.cs) | Fixed per-channel gains remove the scanner's color cast (red reads about 11% low on white paper), so colored paper keeps its color. Then it finds the paper against the gray backing, deskews and crops it in one resample, then applies auto levels. Bleed-through reduction flattens the background and whitens faint grays. |
 | Color | [Imaging/AutoColor.cs](Imaging/AutoColor.cs) | Picks color (JPEG), 4-bit gray, or 2-bit gray for each page. Faded receipt print is kept at 4-bit. |
 | OCR | [Imaging/PageOcr.cs](Imaging/PageOcr.cs) | PaddleOCR PP-OCRv5 through [RapidOcrNet](https://www.nuget.org/packages/RapidOcrNet) (ONNX Runtime). It runs in overlapping strips at full resolution so long receipts stay readable. |
 | PDF | [Imaging/PdfWriter.cs](Imaging/PdfWriter.cs) | A minimal streaming writer: one image per page with an invisible, searchable text layer. |

@@ -129,7 +129,8 @@ public sealed class MainForm : Form
         OfferToCloseScanSnap(); // it may have started since MyScan did (e.g. after the scanner was plugged in)
         _cts = new CancellationTokenSource();
         SetScanning(true);
-        var options = new ScanOptions((DocumentType)_docType.SelectedIndex, Cleanup: _cleanup.Checked, Ocr: _ocr.Checked, ReduceBleedThrough: _bleed.Checked);
+        var options = new ScanOptions((DocumentType)_docType.SelectedIndex, Cleanup: _cleanup.Checked, Ocr: _ocr.Checked, ReduceBleedThrough: _bleed.Checked,
+            ColorGains: _settings.ColorGains);
 
         string baseStatus = "";
         var progress = new Progress<ScanProgress>(p =>

@@ -15,10 +15,13 @@ public enum DocumentType { Receipt, Document, Photo }
 /// <param name="Type">Receipt: front only, gray, receipt data. Document: duplex, auto color. Photo: front only, 600 dpi color, no processing.</param>
 /// <param name="ReduceBleedThrough">Flatten the background and whiten faint grays.</param>
 public sealed record ScanOptions(DocumentType Type, bool Cleanup = true, bool Ocr = true, bool ReduceBleedThrough = false,
-    string VisionModel = ReceiptVision.DefaultModel)
+    string VisionModel = ReceiptVision.DefaultModel, ColorGains? ColorGains = null)
 {
     /// <summary>300 dpi suits text, receipts and OCR; photos get the scanner's full 600 dpi.</summary>
     public int Dpi => Type == DocumentType.Photo ? 600 : 300;
+
+    /// <summary>Fixed correction for the scanner's color cast, applied to every page first.</summary>
+    public ColorGains Gains => ColorGains ?? Imaging.ColorGains.Default;
     public bool Duplex => Type == DocumentType.Document;
     /// <summary>Never color: receipts are always 2-bit (or 4-bit for faded print).</summary>
     public bool ForceGray => Type == DocumentType.Receipt;
@@ -103,7 +106,7 @@ public static class ScanJob
             opened = S1300iScanner.Open(options.Dpi);
             Log($"Connected: {opened.Model} ({(opened.UsbPower ? "USB" : "AC")} power), " +
                 $"{options.Type}: {opened.Dpi} dpi, {(options.Duplex ? "duplex" : "front only")}, " +
-                $"{(options.ForceGray ? "gray" : options.SaveAsPng ? "color" : "auto color")}");
+                $"{(options.ForceGray ? "gray" : options.SaveAsPng ? "color" : "auto color")}, color balance {options.Gains}");
 
             Status("Feeding paper...");
             if (!opened.FeedPage())
@@ -249,6 +252,7 @@ public static class ScanJob
                 void ProcessPage(ScannedPage page, string label, bool isBack)
                 {
                     var psw = Stopwatch.StartNew();
+                    ColorBalance.Apply(page, options.Gains);
                     if (photos != null)
                     {
                         photos.AddPage(page);
