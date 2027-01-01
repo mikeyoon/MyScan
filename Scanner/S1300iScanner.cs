@@ -12,20 +12,7 @@ public sealed record ScannedPage(int Width, int Height, int Dpi, byte[] Bgr, boo
 public sealed record HardwareStatus(bool ScanButton, bool Sleeping);
 
 /// <summary>
-/// Contrast curve applied in the scanner. Points are on the 0-255 scale of the calibrated signal:
-/// values at or below <see cref="BlackPoint"/> become black, at or above <see cref="WhitePoint"/> white.
-/// Gamma above 1 darkens mid-tones (bolder text); 1 is linear.
-/// Calibrated white lands at ~172-185 depending on channel, so WhitePoint must stay below 172
-/// for paper to come out pure white.
-/// </summary>
-public sealed record ToneCurve(double BlackPoint, double WhitePoint, double Gamma)
-{
-    public static readonly ToneCurve Linear = new(0, 255, 1.0);
-    public static readonly ToneCurve Document = new(BlackPoint: 35, WhitePoint: 160, Gamma: 1.2);
-}
-
-/// <summary>
-/// Driver for the Fujitsu ScanSnap S1300i over usbscan.sys, front side only, color.
+/// Driver for the Fujitsu ScanSnap S1300i over usbscan.sys, front side or duplex, color.
 ///
 /// The protocol, calibration algorithm and constants are ported from the SANE epjitsu
 /// backend (sane-backends/backend/epjitsu.c, GPL-2.0+, m. allan noah et al.).
@@ -63,16 +50,9 @@ public sealed class S1300iScanner : IDisposable
     public bool IsCalibrated { get; private set; }
     public int Dpi => _p.Dpi;
 
-    /// <summary>
-    /// Tone curve sent to the scanner by <see cref="Calibrate"/>. Linear by default so the gray
-    /// backing stays distinguishable from paper for cropping; contrast is applied afterwards.
-    /// </summary>
-    public ToneCurve ToneCurve { get; set; } = ToneCurve.Linear;
-
     /// <summary>Output width: the full 8.64in sensor, so some backing shows beside even letter-size paper.</summary>
     public int PageWidth => _p.PlaneWidth;
     private int PixelBytes => _p.PlaneWidth * 3;            // one descrambled line, one head
-    private int XStartOffset => (_p.PlaneWidth - PageWidth) / 2;
     private int TopSkipLines => _p.Dpi / 2;                 // 0.5in ADF lead-in (adf_height_padding)
     private int MaxOutputLines => (int)(MaxPageInches * _p.Dpi);
     private int WindowLines => Math.Min(MaxOutputLines + TopSkipLines, 0xffff);
@@ -134,7 +114,7 @@ public sealed class S1300iScanner : IDisposable
         if (inLen == 0) return Array.Empty<byte>();
 
         var buf = new byte[inLen];
-        int n = _dev.Read(buf, 0, inLen);
+        int n = _dev.Read(buf);
         return n == inLen ? buf : buf[..n];
     }
 
@@ -246,15 +226,14 @@ public sealed class S1300iScanner : IDisposable
     // ===================================================================
 
     /// <summary>
-    /// Calibrates, or re-sends the previous calibration when <paramref name="reuse"/> is set and one exists
-    /// for this resolution since the scanner was powered on.
+    /// Calibrates, or re-sends the previous calibration when one exists for this resolution since the
+    /// scanner was powered on.
     /// </summary>
     /// <returns>true if a cached calibration was used.</returns>
-    public bool Calibrate(Action<string> status, CancellationToken ct, bool reuse = true)
+    public bool Calibrate(Action<string> status, CancellationToken ct)
     {
         var key = (_p.Dpi, UsbPower);
-        Calibration? cal = null;
-        bool cached = reuse && CalibrationCache.TryGetValue(key, out cal);
+        bool cached = CalibrationCache.TryGetValue(key, out var cal);
         if (cached)
         {
             status("Applying saved calibration...");
@@ -315,7 +294,7 @@ public sealed class S1300iScanner : IDisposable
         while (true)
         {
             int remain = total - rx + 8;
-            int n = _dev.Read(_readTmp, 0, _readTmp.Length); // S1300i wants big requests
+            int n = _dev.Read(_readTmp); // S1300i wants big requests
             if (n == 0)
             {
                 if (++emptyReads > 3) throw new ScannerException("Scanner stopped sending data.");
@@ -571,29 +550,18 @@ public sealed class S1300iScanner : IDisposable
 
     /// <summary>
     /// send_lut: 12-bit -> 12-bit tone curve the scanner applies to every pixel, one table per channel.
-    /// Calibration targets paper white at ~185/255 (SANE leaves headroom), so this stretches
-    /// [<see cref="ToneCurve.BlackPoint"/>, <see cref="ToneCurve.WhitePoint"/>] to the full range.
+    /// Linear, so the gray backing stays distinguishable from paper for cropping; contrast is applied afterwards.
     /// </summary>
     private void SendLut()
     {
         const int width = 0x6000 / 6; // 4096 entries
-        const int max = width - 1;
-        var curve = ToneCurve;
-        double range = Math.Max(1, curve.WhitePoint - curve.BlackPoint);
-
         var lut = new byte[0x6000];
-        for (int i = 0; i < width; i++)
-        {
-            double in8 = i * 255.0 / max;
-            double t = Math.Clamp((in8 - curve.BlackPoint) / range, 0, 1);
-            int j = (int)Math.Round(Math.Pow(t, curve.Gamma) * max);
-
-            for (int c = 0; c < 3; c++)
+        for (int c = 0; c < 3; c++)
+            for (int i = 0; i < width; i++)
             {
-                lut[c * width * 2 + i * 2] = (byte)(j & 0xff);
-                lut[c * width * 2 + i * 2 + 1] = (byte)((j >> 8) & 0x0f);
+                lut[(c * width + i) * 2] = (byte)i;
+                lut[(c * width + i) * 2 + 1] = (byte)(i >> 8);
             }
-        }
         Ack(B(0x1b, 0xc5), null, "send lut");
         Ack(lut, null, "send lut payload");
     }
@@ -685,7 +653,7 @@ public sealed class S1300iScanner : IDisposable
             if (dst + rowBytes > buffer.Length)
                 Array.Resize(ref buffer, (int)Math.Min((long)maxOut * rowBytes, Math.Max(buffer.Length * 2L, dst + rowBytes)));
 
-            int src = headBase + i * PixelBytes + XStartOffset * 3;
+            int src = headBase + i * PixelBytes;
             int step = 3;
             if (mirror)
             {

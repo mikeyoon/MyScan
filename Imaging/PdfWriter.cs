@@ -1,14 +1,13 @@
 ﻿using System.Globalization;
 using System.IO.Compression;
 using System.Text;
-using System.Windows.Media;
 using MyScan.Scanner;
 
 namespace MyScan.Imaging;
 
 /// <summary>
 /// Minimal streaming PDF writer: one full-page image per page.
-/// Color and 8-bit gray pages are JPEG (DCTDecode); 4-bit, 2-bit and black and white pages are Flate.
+/// Color pages are JPEG (DCTDecode); 4-bit and 2-bit gray pages are Flate.
 /// </summary>
 public sealed class PdfWriter : IDisposable
 {
@@ -41,32 +40,20 @@ public sealed class PdfWriter : IDisposable
     }
 
     /// <param name="words">Optional OCR words, written as an invisible, searchable text layer.</param>
-    /// <param name="blackWhite">Conversion used when <paramref name="mode"/> is black and white.</param>
-    public void AddPage(ScannedPage page, PageColorMode mode, IReadOnlyList<OcrWord>? words = null,
-        BlackWhiteMethod blackWhite = BlackWhiteMethod.Fixed)
+    public void AddPage(ScannedPage page, PageColorMode mode, IReadOnlyList<OcrWord>? words)
     {
         byte[] data;
         string imageDict;
-        switch (mode)
+        if (mode == PageColorMode.Color)
         {
-            case PageColorMode.Color:
-                data = JpegEncoder.Encode(page.Bgr, page.Width, page.Height, PixelFormats.Bgr24, page.Width * 3, page.Dpi, JpegQuality);
-                imageDict = $"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode";
-                break;
-            case PageColorMode.Gray:
-                data = JpegEncoder.Encode(AutoColor.ToGray(page), page.Width, page.Height, PixelFormats.Gray8, page.Width, page.Dpi, JpegQuality);
-                imageDict = $"/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode";
-                break;
-            case PageColorMode.Gray4:
-            case PageColorMode.Gray2:
-                int bits = mode == PageColorMode.Gray4 ? 4 : 2;
-                data = Deflate(AutoColor.ToGrayLevels(page, bits));
-                imageDict = $"/ColorSpace /DeviceGray /BitsPerComponent {bits} /Filter /FlateDecode";
-                break;
-            default:
-                data = Deflate(AutoColor.ToBlackWhite(page, blackWhite));
-                imageDict = $"/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode";
-                break;
+            data = JpegEncoder.Encode(page, scale: 1, JpegQuality);
+            imageDict = "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode";
+        }
+        else
+        {
+            int bits = mode == PageColorMode.Gray4 ? 4 : 2;
+            data = Deflate(AutoColor.ToGrayLevels(page, bits));
+            imageDict = $"/ColorSpace /DeviceGray /BitsPerComponent {bits} /Filter /FlateDecode";
         }
 
         int imageObj = NextObj();
@@ -76,16 +63,9 @@ public sealed class PdfWriter : IDisposable
         double wPt = page.Width * 72.0 / page.Dpi;
         double hPt = page.Height * 72.0 / page.Dpi;
 
-        BeginObj(imageObj);
-        WriteAscii($"<< /Type /XObject /Subtype /Image /Width {page.Width} /Height {page.Height} {imageDict} /Length {data.Length} >>\nstream\n");
-        _out.Write(data);
-        WriteAscii("\nendstream\nendobj\n");
+        WriteStream(imageObj, data, $"/Type /XObject /Subtype /Image /Width {page.Width} /Height {page.Height} {imageDict}");
 
-        var content = Encoding.Latin1.GetBytes($"q {F(wPt)} 0 0 {F(hPt)} 0 0 cm /Im0 Do Q\n" + TextLayer(words, page.Dpi, hPt));
-        BeginObj(contentObj);
-        WriteAscii($"<< /Length {content.Length} >>\nstream\n");
-        _out.Write(content);
-        WriteAscii("\nendstream\nendobj\n");
+        WriteStream(contentObj, Encoding.Latin1.GetBytes($"q {F(wPt)} 0 0 {F(hPt)} 0 0 cm /Im0 Do Q\n" + TextLayer(words, page.Dpi, hPt)));
 
         string fonts = "";
         if (words is { Count: > 0 })
@@ -231,7 +211,7 @@ public sealed class PdfWriter : IDisposable
         WriteStream(toUnicode, Deflate(Encoding.ASCII.GetBytes(cmap.ToString())), "/Filter /FlateDecode");
     }
 
-    private void WriteStream(int obj, byte[] data, string dict)
+    private void WriteStream(int obj, byte[] data, string dict = "")
     {
         BeginObj(obj);
         WriteAscii($"<< {dict} /Length {data.Length} >>\nstream\n");

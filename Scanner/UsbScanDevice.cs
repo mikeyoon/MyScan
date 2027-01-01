@@ -18,7 +18,6 @@ internal sealed class UsbScanDevice : IDisposable
     private const uint IOCTL_SET_TIMEOUT = 0x8000202C;
 
     private readonly SafeFileHandle _handle;
-    private readonly byte[] _readBuffer = new byte[0x10000];
 
     public string Path { get; }
 
@@ -71,13 +70,11 @@ internal sealed class UsbScanDevice : IDisposable
             throw new IOException($"USB short write {written}/{data.Length}");
     }
 
-    /// <summary>Reads up to <paramref name="count"/> bytes (max 64K). Short reads are normal.</summary>
-    public int Read(byte[] dest, int offset, int count)
+    /// <summary>Reads up to a whole <paramref name="buffer"/> (use at most 64K). Short reads are normal.</summary>
+    public int Read(byte[] buffer)
     {
-        count = Math.Min(count, _readBuffer.Length);
-        if (!ReadFile(_handle, _readBuffer, count, out int read, IntPtr.Zero))
+        if (!ReadFile(_handle, buffer, buffer.Length, out int read, IntPtr.Zero))
             throw new IOException($"USB read failed: {new Win32Exception(Marshal.GetLastWin32Error()).Message}");
-        Buffer.BlockCopy(_readBuffer, 0, dest, offset, read);
         return read;
     }
 

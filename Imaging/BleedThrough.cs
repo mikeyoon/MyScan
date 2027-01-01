@@ -9,8 +9,6 @@ namespace MyScan.Imaging;
 ///  2. Whiten near-white grays: on low-color pixels, lighten everything above <see cref="WhitePoint"/>
 ///     to white and stretch the rest. Colored pixels (highlighter, stamps) are left alone.
 ///  3. 2 and 4 bit gray output (<see cref="AutoColor.ToGrayLevels"/>) whitens grays near the paper level again.
-///     For 1-bit output, <see cref="AutoColor.ToBlackWhite"/> uses an adaptive (Sauvola) threshold,
-///     which ignores faint gray that has no strong local contrast.
 /// </summary>
 public static class BleedThrough
 {
@@ -32,23 +30,11 @@ public static class BleedThrough
     private static void FlattenBackground(ScannedPage page)
     {
         int f = Math.Max(1, page.Dpi / AnalysisDpi);
-        int sw = (page.Width + f - 1) / f, sh = (page.Height + f - 1) / f;
         var px = page.Bgr;
         int stride = page.Width * 3;
 
         // Brightest luminance in each f x f cell (paper wins over thin strokes).
-        var small = new byte[sw * sh];
-        for (int y = 0; y < page.Height; y++)
-        {
-            int row = y * stride, srow = (y / f) * sw;
-            for (int x = 0; x < page.Width; x++)
-            {
-                int i = row + x * 3;
-                byte l = (byte)AutoColor.Luma(px[i + 2], px[i + 1], px[i]);
-                ref byte cell = ref small[srow + x / f];
-                if (l > cell) cell = l;
-            }
-        }
+        var small = Filters.ReduceMax(AutoColor.ToGray(page), page.Width, page.Height, f, out int sw, out int sh);
 
         int r = Math.Max(1, (int)(BackgroundRadiusInches * AnalysisDpi));
         var background = Filters.Blur(Filters.Max(small, sw, sh, r), sw, sh, r);
@@ -56,18 +42,10 @@ public static class BleedThrough
         // Divide each pixel by the (bilinearly upsampled) background; never darken.
         Parallel.For(0, page.Height, y =>
         {
-            double sy = Math.Clamp((y + 0.5) / f - 0.5, 0, sh - 1);
-            int y0 = (int)sy, y1 = Math.Min(y0 + 1, sh - 1);
-            double fy = sy - y0;
             int row = y * stride;
             for (int x = 0; x < page.Width; x++)
             {
-                double sx = Math.Clamp((x + 0.5) / f - 0.5, 0, sw - 1);
-                int x0 = (int)sx, x1 = Math.Min(x0 + 1, sw - 1);
-                double fx = sx - x0;
-                double bg = (background[y0 * sw + x0] * (1 - fx) + background[y0 * sw + x1] * fx) * (1 - fy)
-                          + (background[y1 * sw + x0] * (1 - fx) + background[y1 * sw + x1] * fx) * fy;
-                double gain = 255.0 / Math.Max(bg, 64);
+                double gain = 255.0 / Math.Max(Filters.Sample(background, sw, sh, f, x, y), 64);
                 if (gain <= 1) continue;
                 int i = row + x * 3;
                 for (int c = 0; c < 3; c++)

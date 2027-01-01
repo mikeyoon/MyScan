@@ -32,7 +32,7 @@ public static class PageOcr
     /// The recognition model to use. Other than <see cref="OcrLanguage.Latin"/>, it must be on disk
     /// (<see cref="OcrModels.Ensure"/>).
     /// </param>
-    public static List<OcrWord> Recognize(ScannedPage page, OcrLanguage language = OcrLanguage.Latin)
+    public static List<OcrWord> Recognize(ScannedPage page, OcrLanguage language)
     {
         lock (Gate)
         {
@@ -80,6 +80,19 @@ public static class PageOcr
             }
 
             return words;
+        }
+    }
+
+    /// <summary>
+    /// Frees the OCR engines; the next <see cref="Recognize"/> loads them again. ONNX Runtime keeps the
+    /// memory of its largest page (over 2 GB for a letter page) until its sessions are disposed.
+    /// </summary>
+    public static void Unload()
+    {
+        lock (Gate)
+        {
+            foreach (var engine in Engines.Values) engine.Dispose();
+            Engines.Clear();
         }
     }
 

@@ -43,7 +43,7 @@ public static class ScanSnapSoftware
             }
             catch (Exception e) when (e is Win32Exception or InvalidOperationException)
             {
-                if (!p.HasExited) failed.Add(p.ProcessName);
+                if (!HasExited(p)) failed.Add(p.ProcessName);
             }
         }
 
@@ -55,9 +55,12 @@ public static class ScanSnapSoftware
                 "Get-CimInstance Win32_Service -Filter \"State='Running'\" | " +
                 "Where-Object { $_.PathName -match '\\\\PFU\\\\' } | " +
                 "ForEach-Object { Stop-Service -Name $_.Name -Force }";
+            // Full path, because it runs as administrator: a bare name could find another program first.
+            var powerShell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
+                "WindowsPowerShell", "v1.0", "powershell.exe");
             try
             {
-                using var ps = Process.Start(new ProcessStartInfo("powershell.exe",
+                using var ps = Process.Start(new ProcessStartInfo(powerShell,
                     "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " +
                     Convert.ToBase64String(Encoding.Unicode.GetBytes(script)))
                 {
@@ -87,7 +90,7 @@ public static class ScanSnapSoftware
         try { return p.HasExited; }
         catch (Exception e) when (e is Win32Exception or InvalidOperationException)
         {
-            // A service process can't be opened without administrator rights; check whether it's still listed.
+            // Services and elevated processes can't be opened without administrator rights; check whether it's still listed.
             try { using var again = Process.GetProcessById(p.Id); return again.ProcessName != p.ProcessName; }
             catch (ArgumentException) { return true; }
         }

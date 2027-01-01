@@ -20,6 +20,18 @@ public static partial class ReceiptRules
     [GeneratedRegex(@"(?<![\d.,])[¥￥₩]?\s?(\d{1,3}(?:,\d{3})+)(?![\d,]|\.\d)|[¥￥₩]\s?(\d+)(?![\d,.])|(?<![\d.,])(\d+)\s?[円원]")]
     private static partial Regex WholeMoney();
 
+    /// <summary>A minus sign attached in front of an amount ("-20.00", "-$20.00", "$-20.00"), as on refunds.</summary>
+    [GeneratedRegex(@"(?:^|\s)[$¥￥₩]?[-−–]$")]
+    private static partial Regex MinusBefore();
+
+    /// <summary>A minus sign attached after an amount ("20.00-").</summary>
+    [GeneratedRegex(@"^[-−](?:\s|$)")]
+    private static partial Regex MinusAfter();
+
+    /// <summary>Tax and tip rates ("9.25%"), which look like amounts.</summary>
+    [GeneratedRegex(@"\d+(?:\.\d+)?\s?%")]
+    private static partial Regex Rate();
+
     /// <summary>OCR sometimes spaces out thousands separators ("65 , 000").</summary>
     [GeneratedRegex(@"(\d)\s?,\s?(\d{3})(?!\d)")]
     private static partial Regex SpacedThousands();
@@ -33,6 +45,12 @@ public static partial class ReceiptRules
     /// </summary>
     [GeneratedRegex(@"(?<!\d)((?:19|20)\d{2})\s?[./\-年]\s?(\d{1,2})\s?[./\-月]\s?(\d{1,2})(?:(?!\d)|(?=\d{1,2}:\d{2}))")]
     private static partial Regex YearFirstDate();
+
+    /// <summary>Month by name: "Nov 23, 2026", "NOV-23-26", "23 November 2026", "23NOV26".</summary>
+    [GeneratedRegex(@"\b(?<month>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[\s\-./]*(?<day>\d{1,2})(?:st|nd|rd|th)?[\s\-./,']+(?<year>\d{4}|\d{2})\b(?!:)" +
+        @"|\b(?<day>\d{1,2})(?:st|nd|rd|th)?[\s\-./]*(?<month>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[\s\-./,']*(?<year>\d{4}|\d{2})\b(?!:)",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex MonthNameDate();
 
     [GeneratedRegex(@"\b(\d{1,2}):(\d{2})(?::\d{2})?\s*([AaPp][Mm])?\b")]
     private static partial Regex TimeOfDay();
@@ -64,7 +82,11 @@ public static partial class ReceiptRules
     [GeneratedRegex(@"\b(age|dob|d\.o\.b|birth\w*|born)\b", RegexOptions.IgnoreCase)]
     private static partial Regex BirthDateLabel();
 
-    /// <summary>Joins OCR words into printed lines (words whose vertical centers overlap), top to bottom.</summary>
+    /// <summary>
+    /// Joins OCR words into printed lines (words whose vertical centers overlap), top to bottom.
+    /// Digits from other scripts become ASCII: Japanese OCR can mix in full-width ones ("4２０"), which
+    /// the patterns' \d matches but decimal.Parse and int.Parse reject.
+    /// </summary>
     public static List<string> Lines(IReadOnlyList<OcrWord> words)
     {
         var lines = new List<(float Top, float Bottom, List<OcrWord> Words)>();
@@ -75,28 +97,65 @@ public static partial class ReceiptRules
             if (line.Words == null) lines.Add((w.Top, w.Bottom, new List<OcrWord> { w }));
             else line.Words.Add(w);
         }
-        return lines.Select(l => string.Join(" ", l.Words.OrderBy(w => w.Left).Select(w => w.Text))).ToList();
+        return lines.Select(l => AsciiDigits(string.Join(" ", l.Words.OrderBy(w => w.Left).Select(w => w.Text)))).ToList();
+    }
+
+    private static string AsciiDigits(string s)
+    {
+        if (s.All(c => c < 128 || !char.IsDigit(c))) return s;
+        return string.Concat(s.Select(c => c >= 128 && char.IsDigit(c) ? (char)('0' + (int)char.GetNumericValue(c)) : c));
     }
 
     /// <summary>All money values printed anywhere on the page (used to verify the vision model's numbers).</summary>
     public static HashSet<decimal> AllAmounts(IEnumerable<string> lines) => lines.SelectMany(Amounts).ToHashSet();
 
-    /// <summary>Money values on the line, left to right: amounts with cents, and whole won/yen amounts.</summary>
+    /// <summary>
+    /// Money values on the line, left to right: amounts with cents, and whole won/yen amounts.
+    /// Negative when a minus sign is attached.
+    /// </summary>
     private static List<decimal> Amounts(string line)
     {
-        line = SpacedThousands().Replace(line, "$1,$2");
-        var found = Money().Matches(line).Select(m => (m.Index, m.Length, Value: ParseMoney(m))).ToList();
+        line = Rate().Replace(SpacedThousands().Replace(line, "$1,$2"), " ");
+        // A match that starts with a space isn't attached to a dash before it ("Total - 20.00").
+        decimal Signed(Match m, decimal value) =>
+            (!char.IsWhiteSpace(m.Value[0]) && MinusBefore().IsMatch(line[..m.Index]))
+            || MinusAfter().IsMatch(line[(m.Index + m.Length)..]) ? -value : value;
+
+        var found = Money().Matches(line).Select(m => (m.Index, m.Length, Value: Signed(m, ParseMoney(m)))).ToList();
         foreach (Match m in WholeMoney().Matches(line))
         {
             if (found.Any(f => m.Index < f.Index + f.Length && f.Index < m.Index + m.Length)) continue; // part of "1,234.56"
             var digits = m.Groups.Values.Skip(1).First(g => g.Success).Value.Replace(",", "");
-            found.Add((m.Index, m.Length, decimal.Parse(digits, CultureInfo.InvariantCulture)));
+            found.Add((m.Index, m.Length, Signed(m, decimal.Parse(digits, CultureInfo.InvariantCulture))));
         }
         return found.OrderBy(f => f.Index).Select(f => f.Value).ToList();
     }
 
-    /// <summary>All plausible transaction dates printed on the page (used to verify the vision model's date).</summary>
-    public static HashSet<string> AllDates(IEnumerable<string> lines) => lines.SelectMany(TransactionDates).ToHashSet();
+    /// <summary>
+    /// All plausible transaction dates printed on the page (used to verify the vision model's date),
+    /// including ones with the month by name, which the rules don't pick themselves.
+    /// </summary>
+    public static HashSet<string> AllDates(IEnumerable<string> lines) =>
+        lines.SelectMany(line => TransactionDates(line).Concat(MonthNameDates(line))).ToHashSet();
+
+    private static IEnumerable<string> MonthNameDates(string line)
+    {
+        if (BirthDateLabel().IsMatch(line)) yield break;
+        foreach (Match m in MonthNameDate().Matches(line))
+        {
+            int month = "janfebmaraprmayjunjulaugsepoctnovdec".IndexOf(m.Groups["month"].Value.ToLowerInvariant(), StringComparison.Ordinal) / 3 + 1;
+            if (PastDate(int.Parse(m.Groups["year"].Value), month, int.Parse(m.Groups["day"].Value)) is { } date) yield return date;
+        }
+    }
+
+    /// <summary>yyyy-MM-dd, or null if there's no such date or it's in the future. Two-digit years are 20xx.</summary>
+    private static string? PastDate(int year, int month, int day)
+    {
+        if (year < 100) year += 2000;
+        if (month is < 1 or > 12 || day < 1 || day > DateTime.DaysInMonth(year, month)) return null;
+        var date = new DateTime(year, month, day);
+        return date <= DateTime.Today.AddDays(1) ? date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : null;
+    }
 
     public static ReceiptData Extract(List<string> lines)
     {
@@ -115,7 +174,9 @@ public static partial class ReceiptRules
             if (r.CardLast4 == null && MaskedCard().Match(line) is { Success: true } card) r.CardLast4 = card.Groups[1].Value;
 
             // Tip suggestion lines ("20%: (Tip $32.20 Total $209.68)") are options, not charges.
-            if (line.Contains('%') && !RatedTaxLabel().IsMatch(line)) continue;
+            // Tax lines can print their rate too ("Sales Tax 9.25% 3.70").
+            if (line.Contains('%') && !RatedTaxLabel().IsMatch(line)
+                && (!TaxLabel().IsMatch(line) || TipLabel().IsMatch(line) || TotalLabel().IsMatch(line))) continue;
             var amounts = Amounts(line);
             if (amounts.Count == 0) continue;
             decimal amount = amounts[^1];
@@ -127,7 +188,12 @@ public static partial class ReceiptRules
         }
 
         r.Date = dateWithTime ?? r.Date;
-        if (r.Total is { } total && r.Tip is { } tip) r.TotalWithTip = total + tip;
+        if (r.Total is { } total && r.Tip is { } tip)
+        {
+            // Some receipts print Subtotal, Tax, Tip and then a Total that already includes the tip.
+            bool included = tip != 0 && r.Subtotal is { } sub && Math.Abs(sub + (r.Tax ?? 0) + tip - total) <= 0.02m;
+            (r.Total, r.TotalWithTip) = included ? (total - tip, total) : (total, total + tip);
+        }
         return r;
     }
 
@@ -151,13 +217,8 @@ public static partial class ReceiptRules
             .Concat(YearFirstDate().Matches(line)
                 .Select(m => (m.Index, Year: int.Parse(m.Groups[1].Value), Month: int.Parse(m.Groups[2].Value), Day: int.Parse(m.Groups[3].Value))))
             .OrderBy(d => d.Index);
-        foreach (var (_, y, month, day) in dates)
-        {
-            int year = y < 100 ? y + 2000 : y;
-            if (month is >= 1 and <= 12 && day >= 1 && day <= DateTime.DaysInMonth(year, month)
-                && new DateTime(year, month, day) <= DateTime.Today.AddDays(1))
-                yield return new DateTime(year, month, day).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-        }
+        foreach (var (_, year, month, day) in dates)
+            if (PastDate(year, month, day) is { } date) yield return date;
     }
 
     private static string? ParseTime(string line)
@@ -187,7 +248,7 @@ public static partial class ReceiptRules
     /// a different weekday, the year was misread or guessed (it's often faded): uses the latest year,
     /// not in the future, in which that month and day falls on the printed weekday.
     /// </summary>
-    public static string? MatchPrintedWeekday(string? date, IEnumerable<string> lines, List<string> notes)
+    public static string? MatchPrintedWeekday(string? date, IEnumerable<string> lines, List<ReceiptNote> notes)
     {
         if (!DateTime.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d)) return date;
         foreach (var line in lines)
@@ -205,7 +266,7 @@ public static partial class ReceiptRules
                     var candidate = new DateTime(year, d.Month, d.Day);
                     if (candidate > DateTime.Today.AddDays(1) || candidate.DayOfWeek != printed) continue;
                     var fixedDate = candidate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                    notes.Add($"weekday: {date} is a {d.DayOfWeek}, but the receipt prints {m.Groups[3].Value} ({printed}); using {fixedDate}");
+                    notes.Add(ReceiptNote.Info($"weekday: {date} is a {d.DayOfWeek}, but the receipt prints {m.Groups[3].Value} ({printed}); using {fixedDate}"));
                     return fixedDate;
                 }
                 return date;

@@ -4,8 +4,8 @@ namespace MyScan;
 
 /// <summary>
 /// Offers to download llama.cpp at startup, then downloads and installs it with a progress bar.
-/// Declining or cancelling sets <see cref="LlamaRuntime.Skipped"/>: receipts use the OCR rules alone
-/// until the next startup, which asks again. A cancelled download is kept and resumes then.
+/// If it isn't installed when the dialog closes, receipts use the OCR rules alone until the next
+/// startup, which asks again. A cancelled download is kept and resumes then.
 /// </summary>
 public sealed class LlamaDownloadDialog : Form
 {
@@ -38,7 +38,7 @@ public sealed class LlamaDownloadDialog : Form
         _intro.MaximumSize = _status.MaximumSize = new Size(width, 0);
         _intro.Text = "MyScan reads receipts with a vision model that runs on llama.cpp, which isn't installed yet. "
             + "Without it, receipts are read with the OCR rules alone.\n\n"
-            + $"Download {LlamaRuntime.Describe()} ({LlamaRuntime.DownloadSize / 1e6:0} MB) into {LlamaRuntime.Folder}? "
+            + $"Download {LlamaRuntime.Describe()} ({HttpDownload.FormatSize(LlamaRuntime.DownloadSize)}) into {LlamaRuntime.Folder}? "
             + "It's only downloaded once.";
         _bar.MinimumSize = new Size(width, LogicalToDeviceUnits(22));
 
@@ -70,9 +70,7 @@ public sealed class LlamaDownloadDialog : Form
                 _cts?.Cancel();
                 return;
             }
-            if (_installed) return;
-            LlamaRuntime.Skipped = true;
-            if (Outcome == "")
+            if (!_installed && Outcome == "")
                 Outcome = "llama.cpp not downloaded; receipts use OCR rules only. MyScan asks again at the next start.";
         };
     }

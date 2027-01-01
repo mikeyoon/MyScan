@@ -1,5 +1,5 @@
-using System.Security.Cryptography;
 using Microsoft.ML.OnnxRuntime;
+using MyScan.Receipts;
 
 namespace MyScan.Imaging;
 
@@ -20,30 +20,21 @@ public enum OcrLanguage
 /// </summary>
 public static class OcrModels
 {
-    private sealed record Pack(string FileName, string Url, string Sha256, long Size);
-
     // RapidOCR's ONNX exports of PaddleOCR PP-OCRv5 (hashes from RapidOCR's default_models.yaml).
-    private static readonly Dictionary<OcrLanguage, Pack> Packs = new()
+    private static readonly Dictionary<OcrLanguage, HttpDownload> Packs = new()
     {
-        [OcrLanguage.Korean] = new("korean_PP-OCRv5_rec_mobile.onnx",
+        [OcrLanguage.Korean] = new(Folder, "korean_PP-OCRv5_rec_mobile.onnx",
             "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/korean_PP-OCRv5_rec_mobile.onnx",
             "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b", 13_488_748),
-        [OcrLanguage.ChineseJapanese] = new("ch_PP-OCRv5_rec_mobile.onnx",
+        [OcrLanguage.ChineseJapanese] = new(Folder, "ch_PP-OCRv5_rec_mobile.onnx",
             "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile.onnx",
             "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5", 16_631_306),
     };
 
-    public static string Folder => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MyScan", "models", "ocr");
+    public static string Folder => Path.Combine(AppSettings.DataFolder, "models", "ocr");
 
     private static string BundledFolder => Path.Combine(AppContext.BaseDirectory, "models", "v5");
 
-    // ModelScope answers 403 to requests without a User-Agent.
-    private static readonly HttpClient Http = new()
-    {
-        Timeout = TimeSpan.FromMinutes(5),
-        DefaultRequestHeaders = { { "User-Agent", "MyScan" } },
-    };
     private static readonly object Gate = new();
     private static readonly HashSet<OcrLanguage> Failed = new();
 
@@ -69,7 +60,7 @@ public static class OcrModels
             return File.Exists(recPath) && File.Exists(keysPath);
         }
         var pack = Packs[language];
-        recPath = Path.Combine(Folder, pack.FileName);
+        recPath = pack.FullPath;
         keysPath = KeysPath(pack);
         return File.Exists(recPath) && File.Exists(keysPath);
     }
@@ -78,7 +69,7 @@ public static class OcrModels
     /// Makes sure the language's model is on disk, downloading it now if needed (a few seconds).
     /// A download that failed is not retried until MyScan restarts, so a missing network doesn't stall every page.
     /// </summary>
-    public static bool Ensure(OcrLanguage language, Action<string>? log)
+    public static bool Ensure(OcrLanguage language, Action<string>? log, CancellationToken ct)
     {
         if (TryFind(language, out _, out _)) return true;
         lock (Gate)
@@ -88,15 +79,14 @@ public static class OcrModels
             var pack = Packs[language];
             try
             {
-                log?.Invoke($"Downloading {language} OCR model ({pack.Size / 1e6:0} MB)...");
+                log?.Invoke($"Downloading {language} OCR model ({HttpDownload.FormatSize(pack.Size)})...");
                 Directory.CreateDirectory(Folder);
-                var model = Path.Combine(Folder, pack.FileName);
-                if (!File.Exists(model)) Download(pack, model);
-                WriteKeys(model, KeysPath(pack));
+                pack.FetchAsync(_ => { }, ct).GetAwaiter().GetResult();
+                WriteKeys(pack.FullPath, KeysPath(pack));
                 log?.Invoke($"{language} OCR model ready.");
                 return true;
             }
-            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException
+            catch (Exception e) when (e is HttpRequestException or IOException
                                           or InvalidDataException or UnauthorizedAccessException or OnnxRuntimeException)
             {
                 Failed.Add(language);
@@ -106,29 +96,7 @@ public static class OcrModels
         }
     }
 
-    private static string KeysPath(Pack pack) => Path.Combine(Folder, Path.GetFileNameWithoutExtension(pack.FileName) + "_dict.txt");
-
-    private static void Download(Pack pack, string path)
-    {
-        var partial = path + ".partial";
-        using (var response = Http.GetAsync(pack.Url, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult())
-        {
-            response.EnsureSuccessStatusCode();
-            using var source = response.Content.ReadAsStream();
-            using var target = File.Create(partial);
-            source.CopyTo(target);
-        }
-
-        string hash;
-        using (var stream = File.OpenRead(partial))
-            hash = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
-        if (hash != pack.Sha256)
-        {
-            File.Delete(partial);
-            throw new InvalidDataException($"{pack.FileName} failed its checksum and was deleted");
-        }
-        File.Move(partial, path, overwrite: true);
-    }
+    private static string KeysPath(HttpDownload pack) => Path.Combine(Folder, Path.GetFileNameWithoutExtension(pack.FileName) + "_dict.txt");
 
     /// <summary>Writes the model's embedded character list ("character" metadata, one per line) as its dictionary.</summary>
     private static void WriteKeys(string modelPath, string keysPath)

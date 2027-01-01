@@ -65,7 +65,7 @@ public static class PageCleanup
             return page;
         }
 
-        var small = BoxBlur(Downsample(page, f, sw, sh), sw, sh, radius: 2);
+        var small = Filters.Blur(Downsample(page, f, sw, sh), sw, sh, r: 2);
 
         // Background: the darker of the left/right border medians (paper may touch one side).
         int border = Math.Max(2, sw / 100);
@@ -88,8 +88,9 @@ public static class PageCleanup
             return page;
         }
 
-        var points = OutlinePoints(mask, sw, sh);
-        double? edgeAngle = SideEdgeAngle(mask, sw, sh);
+        var rows = RowSpans(mask, sw, sh);
+        var points = OutlinePoints(mask, sw, sh, rows);
+        double? edgeAngle = SideEdgeAngle(rows, sw);
         var (angle, uMin, uMax, vMin, vMax) = edgeAngle is double a ? RectAt(points, a) : MinAreaRect(points);
 
         double inset = InsetInches * page.Dpi;
@@ -131,27 +132,6 @@ public static class PageCleanup
         return small;
     }
 
-    private static byte[] BoxBlur(byte[] src, int w, int h, int radius)
-    {
-        var tmp = new byte[src.Length];
-        var dst = new byte[src.Length];
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
-            {
-                int sum = 0, cnt = 0;
-                for (int k = Math.Max(0, x - radius); k <= Math.Min(w - 1, x + radius); k++, cnt++) sum += src[y * w + k];
-                tmp[y * w + x] = (byte)(sum / cnt);
-            }
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
-            {
-                int sum = 0, cnt = 0;
-                for (int k = Math.Max(0, y - radius); k <= Math.Min(h - 1, y + radius); k++, cnt++) sum += tmp[k * w + x];
-                dst[y * w + x] = (byte)(sum / cnt);
-            }
-        return dst;
-    }
-
     private static byte[] Column(byte[] img, int w, int h, int x0, int x1)
     {
         var vals = new byte[(x1 - x0) * h];
@@ -164,18 +144,8 @@ public static class PageCleanup
 
     private static byte Median(byte[] vals) => (byte)Percentile(vals, 0.5);
 
-    private static int Percentile(byte[] vals, double p)
-    {
-        var hist = new int[256];
-        foreach (var v in vals) hist[v]++;
-        long target = (long)(vals.Length * p), acc = 0;
-        for (int i = 0; i < 256; i++)
-        {
-            acc += hist[i];
-            if (acc > target) return i;
-        }
-        return 255;
-    }
+    private static int Percentile(byte[] vals, double p) =>
+        Filters.LevelAt(Filters.Histogram(vals), (long)(vals.Length * p) + 1);
 
     /// <summary>Bright blobs at least this fraction of the largest one are also paper.</summary>
     private const double MinPieceOfLargest = 0.02;
@@ -229,8 +199,21 @@ public static class PageCleanup
         }
     }
 
+    /// <summary>The leftmost and rightmost mask pixel on every row, or -1 for both on an empty one.</summary>
+    private static (int Left, int Right)[] RowSpans(bool[] mask, int w, int h)
+    {
+        var rows = new (int Left, int Right)[h];
+        for (int y = 0; y < h; y++)
+        {
+            int l = -1, r = -1;
+            for (int x = 0; x < w; x++) if (mask[y * w + x]) { if (l < 0) l = x; r = x; }
+            rows[y] = (l, r);
+        }
+        return rows;
+    }
+
     /// <summary>Corners of the outermost mask pixels on every row and column (enough for the hull).</summary>
-    private static List<(double X, double Y)> OutlinePoints(bool[] mask, int w, int h)
+    private static List<(double X, double Y)> OutlinePoints(bool[] mask, int w, int h, (int Left, int Right)[] rows)
     {
         var pts = new List<(double, double)>();
         void AddCell(int x, int y)
@@ -238,11 +221,7 @@ public static class PageCleanup
             pts.Add((x, y)); pts.Add((x + 1, y)); pts.Add((x, y + 1)); pts.Add((x + 1, y + 1));
         }
         for (int y = 0; y < h; y++)
-        {
-            int l = -1, r = -1;
-            for (int x = 0; x < w; x++) if (mask[y * w + x]) { if (l < 0) l = x; r = x; }
-            if (l >= 0) { AddCell(l, y); AddCell(r, y); }
-        }
+            if (rows[y].Left >= 0) { AddCell(rows[y].Left, y); AddCell(rows[y].Right, y); }
         for (int x = 0; x < w; x++)
         {
             int t = -1, b = -1;
@@ -262,15 +241,14 @@ public static class PageCleanup
     /// rows where the paper runs into the side of the scan area are skipped. Null when too little
     /// straight edge is visible to trust.
     /// </summary>
-    private static double? SideEdgeAngle(bool[] mask, int w, int h)
+    private static double? SideEdgeAngle((int Left, int Right)[] spans, int w)
     {
         var left = new List<(double Y, double X)>();
         var right = new List<(double Y, double X)>();
         int rows = 0;
-        for (int y = 0; y < h; y++)
+        for (int y = 0; y < spans.Length; y++)
         {
-            int l = -1, r = -1;
-            for (int x = 0; x < w; x++) if (mask[y * w + x]) { if (l < 0) l = x; r = x; }
+            var (l, r) = spans[y];
             if (l < 0) continue;
             rows++;
             if (l > 0) left.Add((y + 0.5, l));
@@ -414,14 +392,7 @@ public static class PageCleanup
         for (int i = 128; i < 256; i++) if (hist[i] > hist[peak]) peak = i;
         int white = Math.Max(peak - 8, 100);
 
-        long total = hist.Sum(), acc = 0;
-        int black = 0;
-        for (int i = 0; i < 256; i++)
-        {
-            acc += hist[i];
-            if (acc > total * 0.005) { black = i; break; }
-        }
-        black = Math.Clamp(black, 0, white - 100);
+        int black = Math.Min(Filters.LevelAt(hist, (long)(hist.Sum() * 0.005) + 1), white - 100);
 
         // One curve for all channels, so the paper keeps its color. The scanner's own color cast
         // is removed earlier by ColorBalance.

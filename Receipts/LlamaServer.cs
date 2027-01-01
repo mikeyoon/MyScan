@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 
 namespace MyScan.Receipts;
 
@@ -14,8 +15,7 @@ namespace MyScan.Receipts;
 public sealed class LlamaServer(string exePath, string weightsPath, string projectorPath)
 {
     /// <summary>The server log, overwritten on each start.</summary>
-    public static string LogPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MyScan", "llama-server.log");
+    public static string LogPath => Path.Combine(AppSettings.DataFolder, "llama-server.log");
 
     /// <summary>Receipt images take 2-3k tokens; OCR text and the answer fit in the rest.</summary>
     private const int ContextSize = 8192;
@@ -26,36 +26,46 @@ public sealed class LlamaServer(string exePath, string weightsPath, string proje
 
     private readonly object _lock = new();
     private Process? _process;
+    private Task? _starting;
     private string? _startError;
 
     public string BaseUrl { get; private set; } = "";
 
+    /// <summary>Random key that requests must send as a bearer token, so other programs on this PC can't use the server.</summary>
+    public string ApiKey { get; } = RandomNumberGenerator.GetHexString(64);
+
     /// <summary>Starts the server if it isn't running and waits until the model is loaded.</summary>
+    /// <param name="ct">Stops waiting; the model keeps loading, ready for the next receipt.</param>
     /// <returns>The server's base URL.</returns>
-    public string EnsureStarted(Action<string>? log)
+    public string EnsureStarted(Action<string>? log, CancellationToken ct = default)
     {
+        Task starting;
         lock (_lock)
         {
-            if (_process is { HasExited: false }) return BaseUrl;
-            // A failed load (missing files, out of VRAM) would fail again; don't wait minutes on every receipt.
-            if (_startError != null) throw new InvalidOperationException(_startError);
-            if (_process != null) log?.Invoke($"Vision model server exited (code {_process.ExitCode}); restarting.");
-
-            try
+            if (_starting is not { IsCompleted: false })
             {
-                Start(log);
-                return BaseUrl;
+                if (_process is { HasExited: false }) return BaseUrl;
+                // A failed load (missing files, out of VRAM) would fail again; don't wait minutes on every receipt.
+                if (_startError != null) throw new InvalidOperationException(_startError);
+                if (_process != null) log?.Invoke($"Vision model server exited (code {_process.ExitCode}); restarting.");
+                _starting = Task.Run(() =>
+                {
+                    try { Start(log); }
+                    catch (InvalidOperationException e)
+                    {
+                        _startError = e.Message;
+                        throw;
+                    }
+                });
             }
-            catch (InvalidOperationException e)
-            {
-                _startError = e.Message;
-                throw;
-            }
+            starting = _starting;
         }
+        starting.WaitAsync(ct).GetAwaiter().GetResult(); // not under the lock, so a cancelled scan needn't wait
+        return BaseUrl;
     }
 
     /// <summary>Stops the server, freeing the model's VRAM.</summary>
-    public void Stop()
+    private void Stop()
     {
         lock (_lock)
         {
@@ -69,7 +79,7 @@ public sealed class LlamaServer(string exePath, string weightsPath, string proje
     {
         int port = FreePort();
         BaseUrl = $"http://127.0.0.1:{port}";
-        Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
+        Directory.CreateDirectory(AppSettings.DataFolder);
         try { File.Delete(LogPath); } catch (IOException) { }
 
         var psi = new ProcessStartInfo(exePath)
@@ -90,7 +100,10 @@ public sealed class LlamaServer(string exePath, string weightsPath, string proje
         })
             psi.ArgumentList.Add(arg);
 
-        log?.Invoke("Loading vision model (first receipt)...");
+        // In the environment rather than an argument, since command lines show up in process listings.
+        psi.Environment["LLAMA_API_KEY"] = ApiKey;
+
+        log?.Invoke("Loading vision model...");
         var sw = Stopwatch.StartNew();
         try
         {
@@ -102,7 +115,7 @@ public sealed class LlamaServer(string exePath, string weightsPath, string proje
         }
         if (Job.Value != IntPtr.Zero) AssignProcessToJobObject(Job.Value, _process.Handle);
 
-        // /health answers 503 while the model loads and 200 once it's ready.
+        // /health needs no key. It answers 503 while the model loads and 200 once it's ready.
         while (true)
         {
             if (_process.HasExited)

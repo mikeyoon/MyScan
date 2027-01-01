@@ -1,23 +1,22 @@
+using System.Globalization;
 using MyScan.Imaging;
 using MyScan.Scanner;
 
 namespace MyScan.Receipts;
 
-/// <summary>
-/// Combines the OCR-text rules with the vision model and cross-checks the result:
-///  - printed amounts the model reports must appear in the OCR text, otherwise the rules value wins;
-///  - subtotal + tax must equal the total, and total + tip must equal the total with tip;
-///  - any disagreement or failed check sets <see cref="ReceiptData.NeedsReview"/>.
-/// </summary>
 /// <summary>OCR words and the language model that read them.</summary>
 public sealed record OcrText(IReadOnlyList<OcrWord> Words, OcrLanguage Language);
 
+/// <summary>
+/// Combines the OCR-text rules with the vision model and cross-checks the result:
+///  - printed amounts and dates the model reports must appear in the OCR text, otherwise the rules value wins;
+///  - subtotal + tax must equal the total, and total + tip must equal the total with tip;
+///  - any disagreement, failed check or value that nothing confirms sets <see cref="ReceiptData.NeedsReview"/>.
+/// </summary>
+/// <param name="vision">The vision model, once <see cref="ReceiptVision.TryPrepare"/> says it's ready; null uses the rules alone.</param>
 public sealed class ReceiptExtractor(ReceiptVision? vision)
 {
     private const decimal Tolerance = 0.02m;
-
-    public ReceiptData Extract(ScannedPage page, IReadOnlyList<OcrWord> words, Action<string>? log = null) =>
-        Extract(page, new OcrText(words, OcrLanguage.Latin), reread: null, log).Data;
 
     /// <summary>
     /// Extracts the receipt fields. When the model's currency says the receipt is in another script
@@ -25,50 +24,46 @@ public sealed class ReceiptExtractor(ReceiptVision? vision)
     /// the page is read again with that language's OCR model (downloaded on first use) and the
     /// rules and cross-checks use the new text.
     /// </summary>
-    /// <param name="reread">Runs OCR on the page in another language; null never re-reads.</param>
+    /// <param name="reread">Runs OCR on the page in another language.</param>
     /// <returns>The receipt data and the OCR text it was checked against, for the PDF's text layer.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> was cancelled.</exception>
     public (ReceiptData Data, OcrText Text) Extract(ScannedPage page, OcrText text,
-        Func<OcrLanguage, IReadOnlyList<OcrWord>>? reread, Action<string>? log = null)
+        Func<OcrLanguage, IReadOnlyList<OcrWord>> reread, Action<string>? log, CancellationToken ct)
     {
         var lines = ReceiptRules.Lines(text.Words);
         var rules = ReceiptRules.Extract(lines);
-        if (vision == null) return (Finish(rules, new() { "vision model not used" }), text);
-        if (!vision.TryPrepare(log, out var status))
+        if (vision == null) return (Finish(rules, [ReceiptNote.Info("vision model not used")]), text);
+
+        // Null, after logging why, when the model fails; a cancelled scan throws instead.
+        ReceiptData? See(string fallback)
         {
-            log?.Invoke($"Receipt data: {status}; using OCR rules only.");
-            return (Finish(rules, new() { "vision model not ready" }), text);
+            try
+            {
+                return vision.Extract(page, lines, log, ct);
+            }
+            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or InvalidOperationException or System.Text.Json.JsonException)
+            {
+                ct.ThrowIfCancellationRequested();
+                log?.Invoke($"Vision model failed ({e.Message}); {fallback}.");
+                return null;
+            }
         }
 
-        ReceiptData seen;
-        try
-        {
-            seen = vision.Extract(page, lines, log);
-        }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or InvalidOperationException or System.Text.Json.JsonException)
-        {
-            log?.Invoke($"Vision model failed ({e.Message}); using OCR rules only.");
-            return (Finish(rules, new() { "vision model failed" }), text);
-        }
+        if (See("using OCR rules only") is not { } seen)
+            return (Finish(rules, [new(NoteKind.Failed, "vision model failed")]), text);
 
-        var notes = new List<string>();
-        if (reread != null && OcrModels.ForCurrency(seen.Currency) is { } wanted && wanted != text.Language
-            && OcrModels.Ensure(wanted, log))
+        var notes = new List<ReceiptNote>();
+        if (OcrModels.ForCurrency(seen.Currency) is { } wanted && wanted != text.Language
+            && OcrModels.Ensure(wanted, log, ct))
         {
             text = new OcrText(reread(wanted), wanted);
             lines = ReceiptRules.Lines(text.Words);
             rules = ReceiptRules.Extract(lines);
-            notes.Add($"ocr: read again as {wanted} ({seen.Currency})");
+            notes.Add(ReceiptNote.Info($"ocr: read again as {wanted} ({seen.Currency})"));
 
             // The first answer came from Latin OCR text, which drops Korean/Japanese names (a mall's 매장:
             // line, a restaurant's name), so ask again with the text the model can actually use.
-            try
-            {
-                seen = vision.Extract(page, lines, log);
-            }
-            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or InvalidOperationException or System.Text.Json.JsonException)
-            {
-                log?.Invoke($"Vision model failed on the {wanted} OCR text ({e.Message}); keeping its first answer.");
-            }
+            seen = See($"keeping its answer from before the {wanted} OCR") ?? seen;
         }
 
         var printed = ReceiptRules.AllAmounts(lines);
@@ -79,13 +74,13 @@ public sealed class ReceiptExtractor(ReceiptVision? vision)
             Location = seen.Location,
             Time = seen.Time ?? rules.Time,
             // Exactly four digits: on "-593*" the last digit is masked, and models then return "593".
-            CardLast4 = Agree("card", seen.CardLast4, rules.CardLast4, notes) is { Length: 4 } card && card.All(char.IsAsciiDigit) ? card : null,
+            CardLast4 = Agree(ReceiptField.Card, seen.CardLast4, rules.CardLast4, notes) is { Length: 4 } card && card.All(char.IsAsciiDigit) ? card : null,
             Currency = seen.Currency ?? "USD",
             Category = seen.Category,
             Date = PrintedDate(seen.Date, rules.Date, ReceiptRules.AllDates(lines), notes),
-            Subtotal = Printed("subtotal", seen.Subtotal, rules.Subtotal, printed, notes),
-            Tax = Printed("tax", seen.Tax, rules.Tax, printed, notes),
-            Total = TipInclusiveTotal(seen, rules.Total, notes) ?? Printed("total", seen.Total, rules.Total, printed, notes),
+            Subtotal = Printed(ReceiptField.Subtotal, seen.Subtotal, rules.Subtotal, printed, notes),
+            Tax = Printed(ReceiptField.Tax, seen.Tax, rules.Tax, printed, notes),
+            Total = TipInclusiveTotal(seen, rules.Total, notes) ?? Printed(ReceiptField.Total, seen.Total, rules.Total, printed, notes),
             // Tips are often handwritten or a marked option, so only the model can see them.
             Tip = seen.Tip ?? rules.Tip,
             TotalWithTip = seen.TotalWithTip,
@@ -93,6 +88,7 @@ public sealed class ReceiptExtractor(ReceiptVision? vision)
 
         r.Date = ReceiptRules.MatchPrintedWeekday(r.Date, lines, notes);
         PreferAmountsThatAddUp(r, seen, notes);
+        ConfirmByArithmetic(r, notes);
 
         if (r.Tip is { } tip && r.Total is { } total && r.TotalWithTip == null)
             r.TotalWithTip = total + tip;
@@ -101,7 +97,7 @@ public sealed class ReceiptExtractor(ReceiptVision? vision)
         if (r.Tip == null && r.Total is { } before && r.TotalWithTip is { } after && after > before)
         {
             r.Tip = after - before;
-            notes.Add($"derived: tip {r.Tip} = total with tip {after} - total {before}");
+            notes.Add(ReceiptNote.Info($"derived: tip {r.Tip} = total with tip {after} - total {before}"));
         }
 
         return (Finish(r, notes), text);
@@ -152,52 +148,61 @@ public sealed class ReceiptExtractor(ReceiptVision? vision)
     }
 
     /// <summary>
-    /// Same total and date, and either the same merchant or the same time. The time covers a bill and
+    /// Same total and date, and either the same known merchant or the same time. The time covers a bill and
     /// its card slip that name the business differently (スシロー's receipt vs "AKINDO SUSHIRO").
     /// </summary>
     private static bool SameTransaction(ReceiptData a, ReceiptData b) =>
         a.Total is { } ta && b.Total is { } tb && Math.Abs(ta - tb) <= Tolerance
         && a.Date != null && a.Date == b.Date
-        && (string.Equals(a.Merchant, b.Merchant, StringComparison.OrdinalIgnoreCase)
+        && (a.Merchant != null && string.Equals(a.Merchant, b.Merchant, StringComparison.OrdinalIgnoreCase)
             || a.Time != null && a.Time == b.Time);
 
-    private ReceiptData Finish(ReceiptData r, List<string> notes)
+    /// <summary>Checks the arithmetic and required fields, then records all the notes and whether any needs review.</summary>
+    private static ReceiptData Finish(ReceiptData r, List<ReceiptNote> notes)
     {
-        r.Checks.AddRange(notes);
-        bool ok = true;
+        void Check(bool pass, string what) =>
+            notes.Add(pass ? ReceiptNote.Info($"ok: {what}") : new(NoteKind.Failed, $"FAILED: {what}"));
 
         if (r.Subtotal is { } sub && r.Tax is { } tax && r.Total is { } total)
-            ok &= Check(r, Math.Abs(sub + tax - total) <= Tolerance, $"subtotal {sub} + tax {tax} = total {total}");
+            Check(Math.Abs(sub + tax - total) <= Tolerance, $"subtotal {sub} + tax {tax} = total {total}");
 
         if (r.Total is { } t && r.Tip is { } tip && r.TotalWithTip is { } withTip)
-            ok &= Check(r, Math.Abs(t + tip - withTip) <= Tolerance, $"total {t} + tip {tip} = {withTip}");
+            Check(Math.Abs(t + tip - withTip) <= Tolerance, $"total {t} + tip {tip} = {withTip}");
 
-        if (r.Total == null) ok &= Check(r, false, "total found");
-        if (r.Date == null) ok &= Check(r, false, "date found");
-        if (r.Merchant == null) r.Checks.Add("missing: merchant");
+        if (r.Total == null) Check(false, "total found");
+        if (r.Date == null) Check(false, "date found");
+        if (r.Merchant == null) notes.Add(ReceiptNote.Info("missing: merchant"));
 
-        r.NeedsReview = !ok || notes.Any(n => n.StartsWith("mismatch") || n.Contains("failed"));
+        r.Checks = notes.Select(n => n.ToString()).ToList();
+        r.NeedsReview = notes.Any(n => n.NeedsReview);
         return r;
     }
 
-    private static bool Check(ReceiptData r, bool pass, string what)
-    {
-        r.Checks.Add((pass ? "ok: " : "FAILED: ") + what);
-        return pass;
-    }
-
     /// <summary>For printed amounts: trust the model only if its number actually appears on the page.</summary>
-    private static decimal? Printed(string field, decimal? model, decimal? rule, HashSet<decimal> printed, List<string> notes)
+    private static decimal? Printed(ReceiptField field, decimal? model, decimal? rule, HashSet<decimal> printed, List<ReceiptNote> notes)
     {
         if (model is { } m && rule is { } r && m != r)
         {
             bool modelOnPage = printed.Contains(m);
-            notes.Add($"mismatch: {field} model {m} vs OCR {r}; using {(modelOnPage ? m : r)}");
+            notes.Add(ReceiptNote.Mismatch(field, m, r, used: modelOnPage ? m : r));
             return modelOnPage ? m : r;
         }
-        if (model is { } only && !printed.Contains(only) && rule == null)
-            notes.Add($"unverified: {field} {only} not found in OCR text");
+        // Zero (usually "no tax") often isn't printed.
+        if (model is { } only && only != 0 && !printed.Contains(only) && rule == null)
+            notes.Add(ReceiptNote.Unverified(field, only));
         return model ?? rule;
+    }
+
+    /// <summary>
+    /// When exactly one of subtotal, tax and total wasn't found in the OCR text but the three add up,
+    /// the other two confirm it, so it no longer marks the receipt for review.
+    /// </summary>
+    private static void ConfirmByArithmetic(ReceiptData r, List<ReceiptNote> notes)
+    {
+        if (r.Subtotal is not { } sub || r.Tax is not { } tax || r.Total is not { } total
+            || Math.Abs(sub + tax - total) > Tolerance) return;
+        var unverified = notes.FindAll(n => n.Kind == NoteKind.Unverified && n.IsAmount);
+        if (unverified is [var one]) notes[notes.IndexOf(one)] = one.Settled("confirmed by arithmetic");
     }
 
     /// <summary>
@@ -205,24 +210,19 @@ public sealed class ReceiptExtractor(ReceiptVision? vision)
     /// subtotal + tax = total does, the OCR misread (e.g. "15,000" as 151000): use the model's amounts.
     /// The mismatch is then settled, so it no longer marks the receipt for review.
     /// </summary>
-    private static void PreferAmountsThatAddUp(ReceiptData r, ReceiptData seen, List<string> notes)
+    private static void PreferAmountsThatAddUp(ReceiptData r, ReceiptData seen, List<ReceiptNote> notes)
     {
         if (r.Subtotal is not { } sub || r.Tax is not { } tax || r.Total is not { } total
             || Math.Abs(sub + tax - total) <= Tolerance) return;
         if (seen.Subtotal is not { } ms || seen.Tax is not { } mt || seen.Total is not { } mtot
             || Math.Abs(ms + mt - mtot) > Tolerance) return;
         // Only when the model's total is the one in use: a tip-inclusive or OCR total means a different reading.
-        if (Math.Abs(mtot - total) > Tolerance && !notes.Any(n => n.StartsWith("mismatch: total"))) return;
+        if (Math.Abs(mtot - total) > Tolerance && !notes.Any(n => n is { Kind: NoteKind.Mismatch, Field: ReceiptField.Total })) return;
 
         (r.Subtotal, r.Tax, r.Total) = (ms, mt, mtot);
         for (int i = 0; i < notes.Count; i++)
-        {
-            var n = notes[i];
-            if (!(n.StartsWith("mismatch: subtotal") || n.StartsWith("mismatch: tax") || n.StartsWith("mismatch: total"))) continue;
-            int cut = n.IndexOf("; using", StringComparison.Ordinal);
-            notes[i] = "resolved" + n["mismatch".Length..(cut < 0 ? n.Length : cut)]; // "resolved: subtotal model 15000 vs OCR 151000"
-        }
-        notes.Add($"arithmetic: OCR amounts don't add up; using the model's subtotal {ms} + tax {mt} = total {mtot}");
+            if (notes[i].Kind == NoteKind.Mismatch && notes[i].IsAmount) notes[i] = notes[i].Settled("resolved");
+        notes.Add(ReceiptNote.Info($"arithmetic: OCR amounts don't add up; using the model's subtotal {ms} + tax {mt} = total {mtot}"));
     }
 
     /// <summary>
@@ -230,14 +230,14 @@ public sealed class ReceiptExtractor(ReceiptVision? vision)
     /// Total, but the model correctly reports the pre-tip total, which isn't printed anywhere. If the
     /// model's total with tip is the printed Total and its numbers add up, its pre-tip total is right.
     /// </summary>
-    private static decimal? TipInclusiveTotal(ReceiptData seen, decimal? rule, List<string> notes)
+    private static decimal? TipInclusiveTotal(ReceiptData seen, decimal? rule, List<ReceiptNote> notes)
     {
         if (seen.Total is not { } total || seen.Tip is not { } tip || seen.TotalWithTip is not { } withTip
             || rule is not { } printedTotal || total == printedTotal)
             return null;
         if (Math.Abs(withTip - printedTotal) > Tolerance || Math.Abs(total + tip - withTip) > Tolerance)
             return null;
-        notes.Add($"tip-inclusive: printed total {printedTotal} includes tip {tip}; total {total}");
+        notes.Add(ReceiptNote.Info($"tip-inclusive: printed total {printedTotal} includes tip {tip}; total {total}"));
         return total;
     }
 
@@ -245,23 +245,30 @@ public sealed class ReceiptExtractor(ReceiptVision? vision)
     /// Like amounts: trust the model's date if it's printed on the page. The model understands which
     /// date is the purchase; the rules only see the first plausible one.
     /// </summary>
-    private static string? PrintedDate(string? model, string? rule, HashSet<string> printed, List<string> notes)
+    private static string? PrintedDate(string? model, string? rule, HashSet<string> printed, List<ReceiptNote> notes)
     {
+        if (model != null && !DateTime.TryParseExact(model, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
+        {
+            notes.Add(ReceiptNote.Info($"ignored: date model {model} is not a yyyy-MM-dd date"));
+            model = null;
+        }
         if (model != null && rule != null && model != rule)
         {
             bool modelOnPage = printed.Contains(model);
-            notes.Add($"mismatch: date model {model} vs OCR {rule}; using {(modelOnPage ? model : rule)}");
+            notes.Add(ReceiptNote.Mismatch(ReceiptField.Date, model, rule, used: modelOnPage ? model : rule));
             return modelOnPage ? model : rule;
         }
+        if (model != null && rule == null && !printed.Contains(model))
+            notes.Add(ReceiptNote.Unverified(ReceiptField.Date, model));
         return model ?? rule;
     }
 
     /// <summary>For printed text fields: prefer the OCR reading when both exist but disagree.</summary>
-    private static string? Agree(string field, string? model, string? rule, List<string> notes)
+    private static string? Agree(ReceiptField field, string? model, string? rule, List<ReceiptNote> notes)
     {
         if (model != null && rule != null && !string.Equals(model, rule, StringComparison.OrdinalIgnoreCase))
         {
-            notes.Add($"mismatch: {field} model {model} vs OCR {rule}; using OCR");
+            notes.Add(ReceiptNote.Mismatch(field, model, rule, used: "OCR"));
             return rule;
         }
         return model ?? rule;

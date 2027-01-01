@@ -1,3 +1,4 @@
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -21,66 +22,45 @@ public sealed class ReceiptVision(string model)
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
 
-    // One server for the session: the model loads on the first receipt and stays loaded until MyScan exits.
+    // One server for the session: the model loads when the first receipt is scanned and stays loaded until MyScan exits.
     private static readonly object ServerLock = new();
     private static LlamaServer? _server;
-    private static string? _serverModel;
 
     public string Model => model;
 
-    /// <summary>
-    /// True if the llama.cpp server and the model are on disk or can be downloaded.
-    /// Does not load or download anything.
-    /// </summary>
-    /// <param name="note">Why it's unavailable, or a note such as a pending download.</param>
-    public bool IsAvailable(out string note)
-    {
-        note = "";
-        if (LlamaRuntime.Skipped && !LlamaRuntime.TryFind(out _))
-        {
-            note = "llama.cpp isn't installed; MyScan offers it at the next start";
-            return false;
-        }
-        bool haveModel = ModelStore.TryFind(model, out _, out _);
-        if (!haveModel && !ModelStore.CanDownload(model))
-        {
-            note = $"model '{model}' is not in {ModelStore.Folder} or Ollama's store";
-            return false;
-        }
-
-        var downloads = new List<string>();
-        if (!LlamaRuntime.TryFind(out _)) downloads.Add($"{LlamaRuntime.Describe()} ({LlamaRuntime.DownloadSize / 1e6:0} MB)");
-        if (!haveModel) downloads.Add($"the model ({ModelStore.DownloadSize(model) / 1e9:0.0} GB)");
-        if (downloads.Count > 0) note = $"downloads {string.Join(" and ", downloads)} on the first receipt";
-        return true;
-    }
+    private const string NoServer = "llama.cpp isn't installed; MyScan offers it at the next start";
+    private string NoModel => $"model '{model}' is not in {ModelStore.Folder} or Ollama's store";
 
     /// <summary>
-    /// True if the llama.cpp server and the model files are on disk. Otherwise starts downloading
-    /// what's missing in the background (when it's downloadable) and returns false with a status line.
+    /// True if the llama.cpp server and the model files are on disk. Otherwise returns false with a
+    /// status line, and starts downloading a missing model in the background when it's downloadable.
     /// </summary>
     public bool TryPrepare(Action<string>? log, out string status)
     {
         status = "";
-        bool haveModel = ModelStore.TryFind(model, out _, out _);
-        bool haveServer = LlamaRuntime.TryFind(out _);
-        if (haveModel && haveServer) return true;
-        if (!haveModel && !ModelStore.CanDownload(model))
-        {
-            status = $"model '{model}' is not in {ModelStore.Folder} or Ollama's store";
-            return false;
-        }
-
-        var parts = new List<string>();
-        if (!haveServer) parts.Add(LlamaRuntime.EnsureDownloading(log));
-        if (!haveModel) parts.Add(ModelStore.EnsureDownloading(model, log));
-        status = string.Join("; ", parts);
+        if (!LlamaRuntime.TryFind(out _)) status = NoServer;
+        else if (ModelStore.TryFind(model, out _, out _)) return true;
+        else status = ModelStore.CanDownload(model) ? ModelStore.EnsureDownloading(model, log) : NoModel;
         return false;
     }
 
-    public ReceiptData Extract(ScannedPage page, IReadOnlyList<string> ocrLines, Action<string>? log = null)
+    /// <summary>
+    /// Starts loading the model in the background (over 10 seconds), so it's ready or nearly so when the
+    /// first receipt needs it. Does nothing if it's already loaded or the files aren't on disk. A failure
+    /// is reported by the first receipt, not here.
+    /// </summary>
+    public void Preload(Action<string>? log)
     {
-        var json = Ask(page, Prompt + "\n\nOCR text (may contain errors):\n" + string.Join("\n", ocrLines), "receipt", Schema, 512, log);
+        Task.Run(() =>
+        {
+            try { Server().EnsureStarted(log); }
+            catch (Exception) { } // including when the files aren't on disk
+        });
+    }
+
+    public ReceiptData Extract(ScannedPage page, IReadOnlyList<string> ocrLines, Action<string>? log, CancellationToken ct)
+    {
+        var json = Ask(page, Prompt + "\n\nOCR text (may contain errors):\n" + string.Join("\n", ocrLines), log, ct);
 
         return new ReceiptData
         {
@@ -100,19 +80,20 @@ public sealed class ReceiptVision(string model)
         };
     }
 
-    private JsonObject Ask(ScannedPage page, string text, string schemaName, string schema, int maxTokens, Action<string>? log)
+    private JsonObject Ask(ScannedPage page, string text, Action<string>? log, CancellationToken ct)
     {
-        var baseUrl = Server().EnsureStarted(log);
+        var server = Server();
+        var baseUrl = server.EnsureStarted(log, ct);
 
         var request = new JsonObject
         {
             ["temperature"] = 0,
-            ["max_tokens"] = maxTokens,
+            ["max_tokens"] = 512,
             ["chat_template_kwargs"] = new JsonObject { ["enable_thinking"] = false },
             ["response_format"] = new JsonObject
             {
                 ["type"] = "json_schema",
-                ["json_schema"] = new JsonObject { ["name"] = schemaName, ["schema"] = JsonNode.Parse(schema) },
+                ["json_schema"] = new JsonObject { ["name"] = "receipt", ["schema"] = JsonNode.Parse(Schema) },
             },
             ["messages"] = new JsonArray
             {
@@ -139,7 +120,12 @@ public sealed class ReceiptVision(string model)
             },
         };
 
-        using var response = Http.PostAsJsonAsync($"{baseUrl}/v1/chat/completions", request).GetAwaiter().GetResult();
+        using var message = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/v1/chat/completions")
+        {
+            Content = JsonContent.Create(request),
+            Headers = { Authorization = new AuthenticationHeaderValue("Bearer", server.ApiKey) },
+        };
+        using var response = Http.SendAsync(message, ct).GetAwaiter().GetResult();
         var body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
         if (!response.IsSuccessStatusCode)
             throw new InvalidOperationException($"llama-server returned {(int)response.StatusCode}: {body}");
@@ -251,15 +237,12 @@ public sealed class ReceiptVision(string model)
     {
         lock (ServerLock)
         {
-            if (_server != null && _serverModel == model) return _server;
+            if (_server != null) return _server; // the model can't change until MyScan restarts
             if (!ModelStore.TryFind(model, out var weights, out var projector))
-                throw new InvalidOperationException($"model '{model}' is not in {ModelStore.Folder} or Ollama's store");
+                throw new InvalidOperationException(NoModel);
             if (!LlamaRuntime.TryFind(out var exe))
                 throw new InvalidOperationException($"llama.cpp is not installed in {LlamaRuntime.Folder}");
-            _server?.Stop(); // only one model in VRAM at a time
-            _server = new LlamaServer(exe, weights, projector);
-            _serverModel = model;
-            return _server;
+            return _server = new LlamaServer(exe, weights, projector);
         }
     }
 

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using MyScan.Scanner;
 
@@ -8,6 +9,7 @@ public sealed class MainForm : Form
 {
     private readonly Button _scanButton = new() { Text = "Scan", AutoSize = true, Padding = new Padding(0, 8, 0, 8), Dock = DockStyle.Fill, Font = new Font("Segoe UI", 12f, FontStyle.Bold) };
     private readonly Button _cancelButton = new() { Text = "Cancel", Dock = DockStyle.Fill, Enabled = false };
+    private readonly Button _optionsButton = new() { Text = "Options", Dock = DockStyle.Fill };
     private readonly Label _status = new() { Text = "Ready. Load paper and press Scan.", AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(0, 4, 0, 4) };
     // Dock.Fill in an auto-sized row makes the bar exactly as tall as the dropdown beside it.
     private readonly ProgressBar _progress = new() { Dock = DockStyle.Fill, MarqueeAnimationSpeed = 30 };
@@ -35,6 +37,7 @@ public sealed class MainForm : Form
     public MainForm()
     {
         Receipts.LlamaRuntime.Preference = _settings.LlamaBackend;
+        if (_settings.OutputFolder is { } folder && Path.IsPathFullyQualified(folder)) ScanJob.RootFolder = folder;
 
         // Scale the fixed sizes below with the display's DPI setting.
         AutoScaleDimensions = new SizeF(96f, 96f);
@@ -51,9 +54,10 @@ public sealed class MainForm : Form
         Font = new Font("Segoe UI", 9.5f);
 
         // Every row sizes to its content except the log, which takes the remaining space.
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 6, Padding = new Padding(12) };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 70));
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 6, Padding = new Padding(12) };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
         for (int i = 0; i < 5; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
@@ -65,16 +69,18 @@ public sealed class MainForm : Form
 
         layout.Controls.Add(_scanButton, 0, 0);
         layout.Controls.Add(_cancelButton, 1, 0);
+        layout.Controls.Add(_optionsButton, 2, 0);
         layout.Controls.Add(_status, 0, 1);
-        layout.SetColumnSpan(_status, 2);
+        layout.SetColumnSpan(_status, 3);
         layout.Controls.Add(_progress, 0, 2);
         layout.Controls.Add(_docType, 1, 2);
+        layout.SetColumnSpan(_docType, 2);
         layout.Controls.Add(options, 0, 3);
-        layout.SetColumnSpan(options, 2);
+        layout.SetColumnSpan(options, 3);
         layout.Controls.Add(_lastFile, 0, 4);
-        layout.SetColumnSpan(_lastFile, 2);
+        layout.SetColumnSpan(_lastFile, 3);
         layout.Controls.Add(_log, 0, 5);
-        layout.SetColumnSpan(_log, 2);
+        layout.SetColumnSpan(_log, 3);
         Controls.Add(layout);
 
         // Item order matches DocumentType.
@@ -93,12 +99,24 @@ public sealed class MainForm : Form
 
         _scanButton.Click += async (_, _) => await ScanAsync();
         _cancelButton.Click += (_, _) => CancelScan();
-        _lastFile.LinkClicked += (_, _) => OpenLastFile();
+        _optionsButton.Click += (_, _) => ShowOptions();
+        // LinkClicked can fire for any mouse button; the right one opens the menu instead.
+        _lastFile.LinkClicked += (_, e) => { if (e.Button == MouseButtons.Left) OpenLastFile(); };
+        _lastFile.ContextMenuStrip = CreateLastFileMenu();
 
         Load += (_, _) =>
         {
-            ScanJob.EnsureFolders();
-            AddLog($"Saving to {ScanJob.RootFolder}");
+            if (_settings.LoadWarning != null) AddLog(_settings.LoadWarning);
+            try
+            {
+                ScanJob.EnsureFolders(ScanJob.RootFolder);
+                AddLog($"Saving to {ScanJob.RootFolder}");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // For example, the folder is on a drive that isn't connected.
+                AddLog($"Warning: can't use the output folder {ScanJob.RootFolder} ({e.Message}). Choose another in Options.");
+            }
             // Shown once the window is up, so the dialogs have a visible owner.
             BeginInvoke(() =>
             {
@@ -110,7 +128,7 @@ public sealed class MainForm : Form
             _button = new ScanButtonWatcher();
             _button.Pressed += async () =>
             {
-                if (_cts != null || _installingLlama) return; // already scanning, or the download dialog is up
+                if (_cts != null || _dialogOpen) return; // already scanning, or a dialog is up
                 AddLog("Scanner button pressed.");
                 await ScanAsync();
             };
@@ -130,6 +148,7 @@ public sealed class MainForm : Form
         _cts = new CancellationTokenSource();
         SetScanning(true);
         var options = new ScanOptions((DocumentType)_docType.SelectedIndex, Cleanup: _cleanup.Checked, Ocr: _ocr.Checked, ReduceBleedThrough: _bleed.Checked,
+            VisionModel: string.IsNullOrWhiteSpace(_settings.VisionModel) ? Receipts.ReceiptVision.DefaultModel : _settings.VisionModel.Trim(),
             ColorGains: _settings.ColorGains);
 
         string baseStatus = "";
@@ -201,6 +220,7 @@ public sealed class MainForm : Form
         _waitingForPaper = false;
         _scanButton.Enabled = !scanning;
         _cancelButton.Enabled = scanning;
+        _optionsButton.Enabled = !scanning;
         _docType.Enabled = !scanning;
         UpdateOptionsEnabled(scanning);
         // Page length isn't known until the paper ends, so show activity rather than a percentage.
@@ -224,19 +244,73 @@ public sealed class MainForm : Form
         _log.ScrollToCaret();
     }
 
+    private ContextMenuStrip CreateLastFileMenu()
+    {
+        var menu = new ContextMenuStrip { ShowImageMargin = false };
+        menu.Items.Add("Open", null, (_, _) => OpenLastFile());
+        menu.Items.Add("Reveal in File Explorer", null, (_, _) => RevealLastFile());
+        menu.Items.Add("Properties", null, (_, _) => ShowLastFileProperties());
+        menu.Opening += (_, e) =>
+        {
+            if (_lastPath == null) { e.Cancel = true; return; } // nothing scanned yet
+            bool exists = File.Exists(_lastPath); // it may have been moved or deleted since
+            foreach (ToolStripItem item in menu.Items) item.Enabled = exists;
+        };
+        return menu;
+    }
+
+    private void RevealLastFile()
+    {
+        if (_lastPath != null && File.Exists(_lastPath))
+            // Full path: a bare name is looked up in MyScan's own folder first, where another program could sit.
+            Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), $"/select,\"{_lastPath}\"")?.Dispose();
+    }
+
+    private void ShowLastFileProperties()
+    {
+        if (_lastPath != null && File.Exists(_lastPath))
+            SHObjectProperties(Handle, SHOP_FILEPATH, _lastPath, null);
+    }
+
+    private const uint SHOP_FILEPATH = 2;
+
+    /// <summary>Shows Explorer's Properties window for a file.</summary>
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool SHObjectProperties(IntPtr hwnd, uint type, string name, string? page);
+
     private void OpenLastFile()
     {
         if (_lastPath != null && File.Exists(_lastPath))
             Process.Start(new ProcessStartInfo(_lastPath) { UseShellExecute = true });
     }
 
-    private bool _installingLlama;
+    /// <summary>A dialog is up, so the scanner's own button must not start a scan.</summary>
+    private bool _dialogOpen;
+
+    private void ShowOptions()
+    {
+        _dialogOpen = true;
+        try
+        {
+            using var dialog = new OptionsDialog(ScanJob.RootFolder);
+            if (dialog.ShowDialog(this) != DialogResult.OK || dialog.OutputFolder == ScanJob.RootFolder) return;
+            ScanJob.RootFolder = dialog.OutputFolder;
+            // The default is saved as null, so it keeps following My Documents if that moves.
+            _settings.OutputFolder = dialog.OutputFolder == ScanJob.DefaultRootFolder ? null : dialog.OutputFolder;
+            SaveSettings();
+            AddLog($"Saving to {ScanJob.RootFolder}");
+        }
+        finally
+        {
+            _dialogOpen = false;
+        }
+    }
 
     /// <summary>Downloads llama.cpp for the receipt vision model, with a progress dialog, unless it's installed.</summary>
     private void InstallLlamaIfMissing()
     {
         if (Receipts.LlamaRuntime.TryFind(out _)) return;
-        _installingLlama = true;
+        _dialogOpen = true;
         try
         {
             using var dialog = new LlamaDownloadDialog();
@@ -245,7 +319,7 @@ public sealed class MainForm : Form
         }
         finally
         {
-            _installingLlama = false;
+            _dialogOpen = false;
         }
     }
 
@@ -276,7 +350,13 @@ public sealed class MainForm : Form
             message.Append("\n\nStopping its background service needs administrator permission, so Windows will ask.");
         message.Append("\n\nScanSnap starts again the next time you sign in to Windows.");
 
-        if (MessageBox.Show(this, message.ToString(), Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+        // The message box still lets the scanner button's events through; a second scan must not start behind it.
+        _dialogOpen = true;
+        DialogResult answer;
+        try { answer = MessageBox.Show(this, message.ToString(), Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning); }
+        finally { _dialogOpen = false; }
+
+        if (answer == DialogResult.Yes)
         {
             UseWaitCursor = true;
             try { AddLog(ScanSnapSoftware.Stop(found)); }

@@ -1,30 +1,41 @@
 namespace MyScan.Imaging;
 
-/// <summary>Separable box-shaped filters on 8-bit single-channel images.</summary>
+/// <summary>Separable box-shaped filters and histograms for 8-bit single-channel images.</summary>
 internal static class Filters
 {
-    public static byte[] Max(byte[] src, int w, int h, int r) => Extreme(src, w, h, r, max: true);
+    public static int[] Histogram(byte[] values)
+    {
+        var hist = new int[256];
+        foreach (var v in values) hist[v]++;
+        return hist;
+    }
 
-    public static byte[] Min(byte[] src, int w, int h, int r) => Extreme(src, w, h, r, max: false);
+    /// <summary>The smallest value with at least <paramref name="count"/> samples at or below it (255 if there are too few).</summary>
+    public static int LevelAt(int[] hist, long count)
+    {
+        int level = 0;
+        for (long acc = 0; level < 255 && (acc += hist[level]) < count; level++) { }
+        return level;
+    }
 
-    private static byte[] Extreme(byte[] src, int w, int h, int r, bool max)
+    public static byte[] Max(byte[] src, int w, int h, int r)
     {
         var tmp = new byte[src.Length];
         var dst = new byte[src.Length];
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
             {
-                byte m = max ? (byte)0 : (byte)255;
+                byte m = 0;
                 for (int k = Math.Max(0, x - r); k <= Math.Min(w - 1, x + r); k++)
-                    m = max ? Math.Max(m, src[y * w + k]) : Math.Min(m, src[y * w + k]);
+                    m = Math.Max(m, src[y * w + k]);
                 tmp[y * w + x] = m;
             }
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
             {
-                byte m = max ? (byte)0 : (byte)255;
+                byte m = 0;
                 for (int k = Math.Max(0, y - r); k <= Math.Min(h - 1, y + r); k++)
-                    m = max ? Math.Max(m, tmp[k * w + x]) : Math.Min(m, tmp[k * w + x]);
+                    m = Math.Max(m, tmp[k * w + x]);
                 dst[y * w + x] = m;
             }
         return dst;
@@ -51,24 +62,22 @@ internal static class Filters
         return dst;
     }
 
-    /// <summary>Shrinks by an integer factor, keeping the max (or min) of each f x f block.</summary>
-    public static byte[] Reduce(byte[] src, int w, int h, int f, bool max, out int sw, out int sh)
+    /// <summary>Shrinks by an integer factor, keeping the max of each f x f block.</summary>
+    public static byte[] ReduceMax(byte[] src, int w, int h, int f, out int sw, out int sh)
     {
-        int rw = (w + f - 1) / f, rh = (h + f - 1) / f;
-        var dst = new byte[rw * rh];
-        if (!max) Array.Fill(dst, (byte)255);
+        sw = (w + f - 1) / f;
+        sh = (h + f - 1) / f;
+        var dst = new byte[sw * sh];
         for (int y = 0; y < h; y++)
         {
-            int srow = (y / f) * rw;
+            int srow = (y / f) * sw;
             for (int x = 0; x < w; x++)
             {
                 byte v = src[y * w + x];
                 ref byte cell = ref dst[srow + x / f];
-                if (max ? v > cell : v < cell) cell = v;
+                if (v > cell) cell = v;
             }
         }
-        sw = rw;
-        sh = rh;
         return dst;
     }
 
