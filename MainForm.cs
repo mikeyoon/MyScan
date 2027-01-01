@@ -44,6 +44,7 @@ public sealed class MainForm : Form
         AutoScaleMode = AutoScaleMode.Dpi;
 
         Text = "MyScan - ScanSnap S1300i";
+        using (var icon = typeof(MainForm).Assembly.GetManifestResourceStream("MyScan.ico")!) Icon = new Icon(icon);
         // AutoScale doesn't resize a code-built form's window, so convert 96-dpi sizes to device pixels here.
         ClientSize = LogicalToDeviceUnits(_settings is { WindowWidth: int w, WindowHeight: int h }
             ? new Size(Math.Max(w, 420), Math.Max(h, 300))

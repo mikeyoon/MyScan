@@ -13,7 +13,13 @@
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
     <RootNamespace>MyScan</RootNamespace>
+    <ApplicationIcon>MyScan.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The window icon; ApplicationIcon only sets the exe's. -->
+    <EmbeddedResource Include="MyScan.ico" LogicalName="MyScan.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- PaddleOCR PP-OCRv5 models on ONNX Runtime (models ship in the package, copied to models/v5). -->
